@@ -15,3 +15,7 @@ apps/desktop/release/
 
 # graphify (grafo de conhecimento do código)
 graphify-out/
+
+# Relatórios dos testes no navegador (Playwright)
+playwright-report/
+test-results/

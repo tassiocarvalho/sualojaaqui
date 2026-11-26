@@ -20,10 +20,18 @@
     "typecheck": "npm run typecheck -w @vl/api && npm run typecheck -w @vl/web",
     "desktop": "npm run build && npm run start -w @vl/desktop",
     "dist": "npm run manual && npm run dist -w @vl/desktop",
-    "manual": "node scripts/build-manual.mjs"
+    "manual": "node scripts/build-manual.mjs",
+    "lint": "eslint . --max-warnings 0",
+    "test:integration": "npm run test:integration -w @vl/api",
+    "test:e2e": "npm run test:e2e -w @vl/web"
   },
   "devDependencies": {
-    "concurrently": "^10.0.6"
+    "@eslint/js": "^10.0.1",
+    "concurrently": "^10.0.6",
+    "eslint": "^10.15.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "globals": "^17.14.0",
+    "typescript-eslint": "^8.74.0"
   },
   "allowScripts": {
     "@prisma/client@6.19.3": true,

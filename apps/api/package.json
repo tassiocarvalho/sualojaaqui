@@ -14,7 +14,8 @@
     "build": "prisma generate && nest build",
     "start:prod": "wait-on -t 120000 tcp:127.0.0.1:5433 && node dist/main.js",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p test",
+    "test:integration": "vitest run --config vitest.integration.config.ts"
   },
   "dependencies": {
     "@nestjs/common": "^11.2.7",
@@ -40,6 +41,7 @@
   "devDependencies": {
     "@nestjs/cli": "^11.0.24",
     "@nestjs/schematics": "^11.1.0",
+    "@swc/core": "^1.16.22",
     "@types/cookie-parser": "^1.4.10",
     "@types/express": "^5.0.6",
     "@types/node": "^24.19.2",
@@ -49,6 +51,7 @@
     "prisma": "^6.19.3",
     "tsx": "^4.23.15",
     "typescript": "~5.9.3",
+    "unplugin-swc": "^2.0.0",
     "vitest": "^4.1.11",
     "wait-on": "^9.5.1"
   }

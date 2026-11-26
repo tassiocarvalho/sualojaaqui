@@ -236,11 +236,14 @@ function CashFlowView({ data }: { data: CashFlow }) {
 }
 
 /** Gráfico de barras (entradas/saídas) com a linha do saldo acumulado — SVG simples, sem biblioteca. */
+const CHART_PAD = { top: 16, bottom: 28, left: 8, right: 8 } as const;
+
 function FlowChart({ days, today }: { days: FlowDay[]; today: string }) {
   const width = 900;
   const height = 260;
-  const pad = { top: 16, bottom: 28, left: 8, right: 8 };
+  const pad = CHART_PAD;
   const chart = useMemo(() => {
+    const pad = CHART_PAD;
     const maxBar = Math.max(1, ...days.map((d) => Math.max(d.inRealized + d.inProjected, d.outRealized + d.outProjected)));
     const cumulative = days.map((d) => d.cumulative);
     const maxAbs = Math.max(maxBar, ...cumulative.map(Math.abs));

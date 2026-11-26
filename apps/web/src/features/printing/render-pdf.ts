@@ -18,6 +18,8 @@ const pdfText = (text: string) =>
   text
     .replace(/\u2212/g, '-')
     .replace(/[\u00a0\u202f]/g, ' ')
+    // S\u00f3 Latin-1 e alguns s\u00edmbolos: a fonte padr\u00e3o do PDF n\u00e3o tem os demais caracteres.
+    // eslint-disable-next-line no-control-regex -- \u0000 \u00e9 o in\u00edcio da faixa permitida, n\u00e3o um caractere procurado
     .replace(/[^\u0000-\u00ff\u2013\u2014\u2018\u2019\u201c\u201d\u2022\u2026\u20ac]/g, '?');
 
 /**

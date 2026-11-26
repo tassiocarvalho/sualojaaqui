@@ -68,6 +68,7 @@ export function ReturnModal({
     setReason('');
     setExchange(false);
     if (saleId) void load({ saleId });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- recarrega só ao abrir ou trocar de venda
   }, [open, saleId]);
 
   const selected = preview

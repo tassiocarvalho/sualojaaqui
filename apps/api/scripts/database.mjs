@@ -103,7 +103,7 @@ const runCommand = (args) =>
 async function main() {
   if (mode === 'stop') return stop();
 
-  let startedHere = false;
+  let startedHere;
   try {
     startedHere = await start();
   } catch (error) {

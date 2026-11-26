@@ -1222,11 +1222,27 @@ No fim do `setup` aparece a **senha provisória do `admin`**. Anote, porque ela 
 | `audit-chain.spec.ts` | Cadeia da auditoria: JSON canônico (ordem das chaves do jsonb), registro alterado, apagado, trocado de usuário/data e forjado sem a chave |
 | `network.spec.ts` | Rede local × internet × loopback (IPv4, IPv6 e IPv4 em socket IPv6) e lista de IPs da integração |
 
+**Testes de integração** (`apps/api/test/integration`): sobem a API real, com os mesmos middlewares da produção, contra um PostgreSQL descartável. Localmente é um PostgreSQL embutido numa pasta temporária; no CI, o serviço PostgreSQL do GitHub Actions. O banco de desenvolvimento não é tocado.
+
+| Suíte | O que garante |
+|---|---|
+| `auth.spec.ts` | Mensagem genérica no login, primeiro acesso obrigatório, anti-CSRF, campos extras recusados, operador sem acesso à auditoria, logout que invalida a sessão e limite de tentativas |
+| `caixa.spec.ts` | Turno completo: abrir (sem dois caixas no mesmo terminal), vender com troco, reenviar a mesma venda em paralelo sem duplicar, preço divergente online × offline, desconto e cancelamento com PIN do gerente (uso único), sangria, fechamento com o dinheiro esperado e auditoria íntegra (e adulteração detectada) |
+| `integracao-pdv.spec.ts` | Chave X-API-Key, consulta por SKU e código de barras e baixa idempotente |
+
+**Testes no navegador** (`apps/web/e2e`, Playwright): o sistema compilado no Chromium, só pelo teclado como no caixa: login, abrir o caixa, bipar com multiplicador, pagar com troco, **vender sem internet e ver a venda subir sozinha quando a conexão volta**, e fechar o caixa com a conta da gaveta.
+
 ```bash
-npm test
+npm test                  # unidade
+npm run test:integration  # API + PostgreSQL descartável
+npm run build && npm run test:e2e   # navegador (na 1ª vez: npx playwright install chromium, em apps/web)
+npm run lint              # ESLint (inclui promessas sem await na API e regras dos hooks do React)
+npm run typecheck
 ```
 
-Além dos testes de unidade, cada entrega foi validada ponta a ponta contra um banco isolado (vendas, caixa, compras, pós-venda, balança, kits e financeiro, mais de 240 verificações pela API) e no navegador. A segurança foi validada no app desktop real, numa pasta isolada: segredos só no bloco do DPAPI, migração do `config.json` antigo, HTTP fechado na rede e HTTPS com a autoridade local, integração desligada, cookie `Secure`, adulteração direta no banco detectada (alteração, registro apagado no fim, inserção por fora e exclusão com o sistema desligado) e restauração do backup criptografado num banco novo, recusando arquivo adulterado e chave errada.
+O **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) roda tudo isso a cada push e pull request, em três etapas: lint/typecheck/unidade, integração e navegador. Quando um teste no navegador falha, o relatório do Playwright (com captura da tela e o rastro de cada passo) fica nos artefatos da execução.
+
+Além dos testes automáticos, cada entrega foi validada ponta a ponta contra um banco isolado (vendas, caixa, compras, pós-venda, balança, kits e financeiro, mais de 240 verificações pela API) e no navegador. A segurança foi validada no app desktop real, numa pasta isolada: segredos só no bloco do DPAPI, migração do `config.json` antigo, HTTP fechado na rede e HTTPS com a autoridade local, integração desligada, cookie `Secure`, adulteração direta no banco detectada (alteração, registro apagado no fim, inserção por fora e exclusão com o sistema desligado) e restauração do backup criptografado num banco novo, recusando arquivo adulterado e chave errada.
 
 ---
 

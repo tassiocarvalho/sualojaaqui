@@ -102,6 +102,7 @@ export function ReceiptModal({
     setTerm('');
     setMethodId(receivable.find((m) => m.kind === 'CASH')?.id ?? receivable[0]?.id ?? '');
     setReceiptId(uuid());
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reinicia o formulário só ao abrir a janela
   }, [open]);
 
   useEffect(() => {

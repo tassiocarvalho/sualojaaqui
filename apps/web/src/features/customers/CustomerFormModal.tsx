@@ -91,6 +91,7 @@ export function CustomerFormModal({
     if (!open) return;
     setForm(customer ? fromCustomer(customer) : { ...EMPTY, ...initial });
     setError(undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reinicia o formulário só ao abrir a janela
   }, [open, customer]);
 
   const update = <K extends keyof FormState>(key: K, value: FormState[K]) => setForm((f) => ({ ...f, [key]: value }));

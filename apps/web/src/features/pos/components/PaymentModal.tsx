@@ -107,6 +107,7 @@ export function PaymentModal({ open, totalCents, methods, customer, online, pres
     setMethodId(methods.find((m) => m.kind === 'CASH')?.id ?? methods[0]?.id ?? '');
     setAmount(formatDecimal(fromCents(totalCents)));
     // Só ao abrir: a lista de formas não deve reiniciar um pagamento em andamento.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- ver acima
   }, [open, totalCents]);
 
   const focusAmount = () => requestAnimationFrame(() => inputRef.current?.select());

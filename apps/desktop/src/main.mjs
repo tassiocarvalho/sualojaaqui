@@ -90,6 +90,7 @@ function loadConfig() {
           'Não foi possível ler a configuração protegida deste computador. Isso acontece se o arquivo veio de ' +
             'outro computador ou de outro usuário do Windows, ou se a senha do Windows foi redefinida pelo administrador.\n\n' +
             `Para recomeçar e restaurar o último backup (com a chave de recuperação), renomeie a pasta:\n${dataRoot}`,
+          { cause: error },
         );
       }
       Object.assign(config, secrets);

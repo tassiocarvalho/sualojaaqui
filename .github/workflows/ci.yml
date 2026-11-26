@@ -1,0 +1,103 @@
+# Roda a cada push e pull request: lint, typecheck, testes de unidade, testes de integração
+# (API + PostgreSQL) e testes no navegador (Playwright). O app desktop (Windows) não entra aqui.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: 24
+  # O binário do Electron (app desktop) não é usado no CI.
+  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+  PRISMA_HIDE_UPDATE_MESSAGE: '1'
+  CHECKPOINT_DISABLE: '1'
+
+jobs:
+  check:
+    name: Lint, typecheck e testes de unidade
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npx prisma generate --schema apps/api/prisma/schema.prisma
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+
+  integration:
+    name: Testes de integração (API + PostgreSQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: teste
+          POSTGRES_PASSWORD: teste-ci-123
+          POSTGRES_DB: sualojaaqui_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U teste -d sualojaaqui_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgresql://teste:teste-ci-123@localhost:5432/sualojaaqui_test?schema=public
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npx prisma generate --schema apps/api/prisma/schema.prisma
+      - run: npm run test:integration
+
+  e2e:
+    name: Testes no navegador (Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: teste
+          POSTGRES_PASSWORD: teste-ci-123
+          POSTGRES_DB: sualojaaqui_e2e
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U teste -d sualojaaqui_e2e"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgresql://teste:teste-ci-123@localhost:5432/sualojaaqui_e2e?schema=public
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+        working-directory: apps/web
+      - run: npm run test:e2e
+      - name: Relatório do Playwright (quando falha)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: apps/web/playwright-report/
+          retention-days: 7
