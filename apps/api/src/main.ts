@@ -5,6 +5,8 @@ import { NestExpressApplication } from '@nestjs/platform-express';
 import cookieParser from 'cookie-parser';
 import { json, type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
+import { readFileSync } from 'node:fs';
+import { createServer, type ServerOptions } from 'node:https';
 import { env, isProduction } from './config/env';
 import { AppModule } from './app.module';
 
@@ -48,7 +50,8 @@ async function bootstrap() {
           formAction: ["'self'"],
           // Só força HTTPS quando o sistema estiver publicado com certificado;
           // sem isso, o acesso pela rede local (http://IP:3000) quebraria.
-          upgradeInsecureRequests: env.COOKIE_SECURE ? [] : null,
+          // Com TLS_PORT o HTTP fica só no próprio computador (localhost) e não pode ser "promovido" a HTTPS.
+          upgradeInsecureRequests: env.COOKIE_SECURE && !env.TLS_PORT ? [] : null,
         },
       },
       hsts: isProduction && env.COOKIE_SECURE,
@@ -72,6 +75,20 @@ async function bootstrap() {
 
   await app.listen(env.PORT, env.HOST);
   Logger.log(`API rodando em http://localhost:${env.PORT}/api`, 'Bootstrap');
+
+  if (env.TLS_PORT) {
+    // HTTPS para os aparelhos da rede local (celular do estoque): a sessão não trafega aberta no Wi-Fi.
+    const tls: ServerOptions = env.TLS_PFX_FILE
+      ? { pfx: readFileSync(env.TLS_PFX_FILE), passphrase: env.TLS_PFX_PASSPHRASE }
+      : { cert: readFileSync(env.TLS_CERT_FILE!), key: readFileSync(env.TLS_KEY_FILE!) };
+    const secure = createServer({ ...tls, minVersion: 'TLSv1.2' }, app.getHttpAdapter().getInstance());
+    await new Promise<void>((resolve, reject) => {
+      secure.once('error', reject);
+      secure.listen(env.TLS_PORT, '0.0.0.0', () => resolve());
+    });
+    app.getHttpServer().once('close', () => secure.close());
+    Logger.log(`HTTPS para a rede local na porta ${env.TLS_PORT}`, 'Bootstrap');
+  }
 }
 
 void bootstrap();

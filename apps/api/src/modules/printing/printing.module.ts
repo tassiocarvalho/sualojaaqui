@@ -11,6 +11,7 @@ import {
   Post,
 } from '@nestjs/common';
 import { IsArray, IsBoolean, IsOptional, IsString, MaxLength } from 'class-validator';
+import { lookup } from 'node:dns/promises';
 import { Socket } from 'node:net';
 import { AuthUser } from '../../common/auth/auth-user';
 import { ClientIp, CurrentUser, RequirePermissions } from '../../common/auth/decorators';
@@ -18,6 +19,7 @@ import { Permission } from '../../common/auth/permissions';
 import { toNumber } from '../../common/decimal';
 import { AppException, badRequest, notFound } from '../../common/errors';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { isPrivateLan, PRINTER_PORT_MAX, PRINTER_PORT_MIN } from '../../common/security/network';
 import { AuditService } from '../audit/audit.service';
 import { CashService } from '../pos/cash.service';
 import { PosModule } from '../pos/pos.module';
@@ -73,6 +75,8 @@ export class PrintingService {
       throw new AppException(HttpStatus.BAD_REQUEST, 'Impressora de rede não configurada (Configurações → Impressão)');
     }
 
+    const address = await resolvePrinterAddress(printer.host, printer.port);
+
     await new Promise<void>((resolve, reject) => {
       const socket = new Socket();
       const fail = (error: Error) => {
@@ -87,11 +91,38 @@ export class PrintingService {
       };
       socket.setTimeout(CONNECT_TIMEOUT_MS, () => fail(new Error('tempo esgotado')));
       socket.once('error', fail);
-      socket.connect(printer.port, printer.host, () => {
+      socket.connect(printer.port, address, () => {
         socket.end(data, () => resolve());
       });
     });
   }
+}
+
+/**
+ * A API só abre conexão com impressoras da rede local, nas portas RAW (9100–9109).
+ * Impede usar a impressora de rede para alcançar o próprio servidor (banco, API) ou a internet.
+ * O nome é resolvido aqui e a conexão vai para o IP conferido (sem segunda consulta ao DNS).
+ */
+async function resolvePrinterAddress(host: string, port: number): Promise<string> {
+  if (!Number.isInteger(port) || port < PRINTER_PORT_MIN || port > PRINTER_PORT_MAX) {
+    throw new AppException(
+      HttpStatus.BAD_REQUEST,
+      `Porta da impressora não permitida (${port}). Use uma porta entre ${PRINTER_PORT_MIN} e ${PRINTER_PORT_MAX}, normalmente 9100.`,
+    );
+  }
+  let address: string;
+  try {
+    address = (await lookup(host)).address;
+  } catch {
+    throw new AppException(HttpStatus.BAD_GATEWAY, `Não foi possível encontrar a impressora "${host}" na rede.`);
+  }
+  if (!isPrivateLan(address)) {
+    throw new AppException(
+      HttpStatus.BAD_REQUEST,
+      `A impressora precisa estar na rede local (ex.: 192.168.0.50). "${host}" aponta para ${address}.`,
+    );
+  }
+  return address;
 }
 
 @Controller('printing')

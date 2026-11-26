@@ -262,7 +262,28 @@ export interface AuditLog {
   details: Record<string, unknown> | null;
   ip: string | null;
   createdAt: string;
+  /** Posição na cadeia de integridade (nula nos registros antigos). */
+  seq: number | null;
   user: { name: string; username: string } | null;
+}
+
+export interface AuditProblem {
+  kind: 'altered' | 'gap' | 'outside-chain' | 'anchor';
+  seq: number | null;
+  id: string | null;
+  createdAt: string | null;
+  message: string;
+}
+
+export interface AuditIntegrity {
+  ok: boolean;
+  checkedAt: string;
+  checked: number;
+  lastSeq: number;
+  legacy: number;
+  anchor: 'ok' | 'missing' | 'invalid' | 'mismatch' | 'disabled';
+  problems: AuditProblem[];
+  problemCount: number;
 }
 
 // ─── Frente de caixa ──────────────────────────────────────────────────────────

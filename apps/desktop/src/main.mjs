@@ -6,15 +6,27 @@
  * Faz backup no Google Drive ao abrir, a cada 4 horas e ao fechar; numa instalação nova,
  * oferece restaurar o backup mais recente. Ao fechar a janela, desliga tudo de forma limpa.
  */
-import { app, BrowserWindow, dialog, Menu, session, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, Menu, session, shell } from 'electron';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { hostname, networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BACKUP_FOLDER_NAME, createBackupService, findGoogleDrive, listBackups } from './backup.mjs';
+import {
+  auditSecret,
+  BackupKeyError,
+  BackupTamperedError,
+  backupMatchesKey,
+  formatRecoveryKey,
+  generateRecoveryKey,
+  parseRecoveryKey,
+} from './backup-crypto.mjs';
 import { createDatabase } from './database.mjs';
+import { dpapiAvailable, protect, unprotect } from './dpapi.mjs';
+import { caDer, caFingerprint, createLocalCa, createServerCert, safeHostName, serverCertCovers } from './tls-cert.mjs';
 
 const require = createRequire(import.meta.url);
 const here = dirname(fileURLToPath(import.meta.url));
@@ -27,6 +39,8 @@ const PRISMA_CLI = join(dirname(require.resolve('prisma/package.json')), 'build'
 
 // Portas próprias do app desktop (não conflitam com o ambiente de desenvolvimento).
 const API_PORT = 3030;
+/** HTTPS para os aparelhos da rede (celular do estoque). O HTTP fica só neste computador. */
+const LAN_TLS_PORT = 3031;
 const DB_PORT = 5434;
 const APP_URL = `http://localhost:${API_PORT}`;
 
@@ -34,6 +48,8 @@ const dataRoot = join(process.env.LOCALAPPDATA ?? app.getPath('userData'), 'VLEs
 const configPath = join(dataRoot, 'config.json');
 const logsDir = join(dataRoot, 'logs');
 const localBackupDir = join(dataRoot, 'backups');
+const tlsDir = join(dataRoot, 'tls');
+const auditAnchorPath = join(dataRoot, 'audit-anchor.json');
 const BACKUP_INTERVAL_MS = 4 * 60 * 60 * 1000;
 mkdirSync(logsDir, { recursive: true });
 const log = createWriteStream(join(logsDir, 'app.log'), { flags: 'a' });
@@ -47,18 +63,50 @@ let backups = null;
 let backupTimer = null;
 let backupRunning = null;
 let restoredFrom = null;
+let lanTls = null;
 let cleanedUp = false;
 
 // ─── Configuração (segredos gerados na primeira execução) ─────────────────────
+//
+// Os segredos (senha do banco, chave das sessões, chave de recuperação...) ficam no config.json
+// protegidos pelo Windows (DPAPI): só o mesmo usuário, neste computador, consegue lê-los.
+// O resto da configuração (pasta do backup, avisos já mostrados) continua legível.
 
 const secret = (bytes) => randomBytes(bytes).toString('base64url');
+const SECRET_FIELDS = ['dbPassword', 'jwtSecret', 'pdvApiKey', 'adminPassword', 'recoveryKey', 'tlsCaKey'];
+let lastProtected = null; // { json, blob }: evita chamar o DPAPI de novo quando os segredos não mudaram
 
 function loadConfig() {
   if (existsSync(configPath)) {
-    const config = JSON.parse(readFileSync(configPath, 'utf8'));
+    const stored = JSON.parse(readFileSync(configPath, 'utf8'));
+    const { protected: blob, plainSecrets, ...config } = stored;
+    if (blob) {
+      let secrets;
+      try {
+        secrets = JSON.parse(unprotect(blob));
+      } catch (error) {
+        writeLog(`Falha ao abrir os segredos protegidos: ${error?.stack ?? error}`);
+        throw new Error(
+          'Não foi possível ler a configuração protegida deste computador. Isso acontece se o arquivo veio de ' +
+            'outro computador ou de outro usuário do Windows, ou se a senha do Windows foi redefinida pelo administrador.\n\n' +
+            `Para recomeçar e restaurar o último backup (com a chave de recuperação), renomeie a pasta:\n${dataRoot}`,
+        );
+      }
+      Object.assign(config, secrets);
+      lastProtected = { json: JSON.stringify(pickSecrets(config)), blob };
+    }
+    if (plainSecrets) Object.assign(config, plainSecrets);
     // Versões até a 1.1 mostravam a senha provisória numa caixa de diálogo.
     if (config.firstAccessDone === undefined && config.adminPasswordShown) config.firstAccessDone = true;
     delete config.adminPasswordShown;
+    // Até a 1.3 os segredos ficavam abertos no arquivo; a partir daqui, protegidos.
+    let changed = !blob || SECRET_FIELDS.some((field) => field in stored);
+    if (!config.recoveryKey) {
+      config.recoveryKey = generateRecoveryKey();
+      config.recoveryKeyConfirmed = false;
+      changed = true;
+    }
+    if (changed) saveConfig(config);
     return config;
   }
   const config = {
@@ -66,15 +114,84 @@ function loadConfig() {
     jwtSecret: secret(48),
     pdvApiKey: secret(32),
     adminPassword: `Adm-${secret(6)}`,
+    recoveryKey: generateRecoveryKey(),
+    recoveryKeyConfirmed: false,
     firstAccessDone: false,
   };
   saveConfig(config);
   return config;
 }
 
+function pickSecrets(config) {
+  return Object.fromEntries(SECRET_FIELDS.filter((field) => config[field] !== undefined).map((field) => [field, config[field]]));
+}
+
 function saveConfig(config) {
   mkdirSync(dataRoot, { recursive: true });
-  writeFileSync(configPath, JSON.stringify(config, null, 2), { encoding: 'utf8', mode: 0o600 });
+  const secrets = pickSecrets(config);
+  const open = Object.fromEntries(Object.entries(config).filter(([field]) => !SECRET_FIELDS.includes(field)));
+  const json = JSON.stringify(secrets);
+  let stored;
+  if (dpapiAvailable()) {
+    const blob = lastProtected?.json === json ? lastProtected.blob : protect(json);
+    lastProtected = { json, blob };
+    stored = { ...open, protected: blob };
+  } else {
+    writeLog('Aviso: proteção do Windows (DPAPI) indisponível; segredos gravados sem proteção');
+    stored = { ...open, plainSecrets: secrets };
+  }
+  // Grava num temporário e renomeia: uma queda de energia não deixa o arquivo pela metade.
+  writeFileSync(`${configPath}.tmp`, JSON.stringify(stored, null, 2), { encoding: 'utf8', mode: 0o600 });
+  renameSync(`${configPath}.tmp`, configPath);
+}
+
+// ─── HTTPS da rede local ─────────────────────────────────────────────────────
+
+/** IPv4 desta máquina nas redes locais (Wi-Fi, cabo). */
+function lanAddresses() {
+  const privateIp = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/;
+  return Object.values(networkInterfaces())
+    .flat()
+    .filter((net) => net && net.family === 'IPv4' && !net.internal && privateIp.test(net.address))
+    .map((net) => net.address);
+}
+
+/**
+ * Garante a autoridade local e o certificado do servidor (refeito se o IP mudou).
+ * Devolve os arquivos para a API, ou null se não deu (aí a rede local fica sem acesso).
+ */
+function ensureTls(config) {
+  try {
+    mkdirSync(tlsDir, { recursive: true });
+    const caPath = join(tlsDir, 'autoridade-local.pem');
+    const host = safeHostName(hostname());
+    let caPem = existsSync(caPath) ? readFileSync(caPath, 'utf8') : null;
+    if (!caPem || !config.tlsCaKey || config.tlsCaHost !== host) {
+      const ca = createLocalCa(host);
+      caPem = ca.certPem;
+      config.tlsCaKey = ca.keyPem;
+      config.tlsCaHost = host;
+      config.lanHttpsNoticeShown = false; // CA nova: o celular precisa instalar de novo
+      writeFileSync(caPath, caPem, 'utf8');
+      writeFileSync(join(tlsDir, 'instalar-no-celular.cer'), caDer(caPem));
+      saveConfig(config);
+      writeLog(`Autoridade local criada (${caFingerprint(caPem)})`);
+    }
+    const certPath = join(tlsDir, 'servidor.pem');
+    const keyPath = join(tlsDir, 'servidor.key');
+    const ips = lanAddresses();
+    const current = existsSync(certPath) && existsSync(keyPath) ? readFileSync(certPath, 'utf8') : null;
+    if (!current || !serverCertCovers(current, caPem, ips)) {
+      const leaf = createServerCert({ certPem: caPem, keyPem: config.tlsCaKey }, host, ips);
+      writeFileSync(keyPath, leaf.keyPem, { encoding: 'utf8', mode: 0o600 });
+      writeFileSync(certPath, leaf.certPem + caPem, 'utf8'); // cadeia completa: servidor + autoridade
+      writeLog(`Certificado HTTPS gerado para ${['localhost', host, ...ips].join(', ')}`);
+    }
+    return { certPath, keyPath, ips, caFile: join(tlsDir, 'instalar-no-celular.cer') };
+  } catch (error) {
+    writeLog(`Falha ao preparar o HTTPS da rede local: ${error?.stack ?? error}`);
+    return null;
+  }
 }
 
 // ─── Processos auxiliares (rodam com o Node embutido no Electron) ────────────
@@ -125,6 +242,11 @@ async function startServices(config) {
   const databaseUrl = `postgresql://vl_estoque:${encodeURIComponent(config.dbPassword)}@127.0.0.1:${DB_PORT}/vl_estoque?schema=public`;
 
   const isNewDatabase = !existsSync(join(dataRoot, 'pgdata', 'PG_VERSION'));
+  if (isNewDatabase) {
+    // Lembra que a pergunta "restaurar o backup?" ainda não foi respondida (se o app fechar no meio, pergunta de novo).
+    config.restorePending = true;
+    saveConfig(config);
+  }
 
   setStatus('Iniciando o banco de dados...');
   database = await createDatabase({
@@ -148,19 +270,36 @@ async function startServices(config) {
     connection: { host: '127.0.0.1', port: DB_PORT, user: 'vl_estoque', password: config.dbPassword, database: 'vl_estoque' },
     log: writeLog,
   });
-  if (isNewDatabase) await offerRestore(config);
+  if (config.restorePending) {
+    await offerRestore(config);
+    delete config.restorePending;
+    saveConfig(config);
+  }
+
+  lanTls = ensureTls(config);
 
   setStatus('Iniciando o sistema...');
   apiProcess = runNode(API_ENTRY, [], {
     NODE_ENV: 'production',
     DATABASE_URL: databaseUrl,
     JWT_SECRET: config.jwtSecret,
-    PDV_API_KEY: config.pdvApiKey,
+    // Integração com PDV externo: desligada, a não ser que "pdvIntegration": true esteja no config.json.
+    PDV_API_KEY: config.pdvIntegration === true ? config.pdvApiKey : '',
+    AUDIT_SECRET: auditSecret(config.recoveryKey),
+    AUDIT_ANCHOR_FILE: auditAnchorPath,
     ...(config.adminPassword && { INITIAL_ADMIN_PASSWORD: config.adminPassword }),
     PORT: String(API_PORT),
-    HOST: '0.0.0.0', // permite acesso de outros aparelhos da rede (celular do estoque)
     WEB_ORIGIN: APP_URL,
-    COOKIE_SECURE: 'false',
+    // Com HTTPS: o HTTP atende só esta janela (localhost) e os outros aparelhos usam HTTPS.
+    // Sem HTTPS (falha ao gerar o certificado), o sistema fica só neste computador.
+    HOST: '127.0.0.1',
+    // Cookie "Secure": o navegador aceita em http://localhost e o exige no HTTPS da rede.
+    COOKIE_SECURE: lanTls ? 'true' : 'false',
+    ...(lanTls && {
+      TLS_PORT: String(LAN_TLS_PORT),
+      TLS_CERT_FILE: lanTls.certPath,
+      TLS_KEY_FILE: lanTls.keyPath,
+    }),
   });
   await waitForApi();
 }
@@ -290,12 +429,83 @@ function cloudBackupDir(config) {
   return drive ? join(drive, BACKUP_FOLDER_NAME) : null;
 }
 
+/**
+ * Pede a chave de recuperação numa janelinha. `check(texto)` devolve a chave pronta ou uma mensagem de erro.
+ * Devolve null se a pessoa disser que não tem a chave (ou fechar a janela).
+ */
+function askRecoveryKey(check) {
+  return new Promise((resolve) => {
+    const win = new BrowserWindow({
+      width: 520,
+      height: 330,
+      resizable: false,
+      minimizable: false,
+      maximizable: false,
+      alwaysOnTop: true,
+      title: 'V&L Estoque',
+      backgroundColor: '#f6f7f9',
+      icon: join(here, 'icon.png'),
+      autoHideMenuBar: true,
+      webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
+    });
+    let done = false;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      resolve(value);
+      if (!win.isDestroyed()) win.close();
+    };
+    win.webContents.on('will-navigate', (event) => event.preventDefault());
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.on('page-title-updated', (event, title) => {
+      event.preventDefault();
+      const [kind, , ...rest] = title.split(':');
+      if (kind === 'cancel') return finish(null);
+      if (kind !== 'submit') return;
+      const result = check(rest.join(':'));
+      if (result.key) return finish(result.key);
+      win.webContents.executeJavaScript(`window.showError(${JSON.stringify(result.error)})`).catch(() => {});
+    });
+    win.on('closed', () => finish(null));
+    win.loadFile(join(here, 'recovery-prompt.html'));
+  });
+}
+
+/** Lê a chave de um backup protegido: a desta instalação, se servir; senão, pede a chave de recuperação. */
+async function recoveryKeyFor(file, config) {
+  const raw = readFileSync(file);
+  if (backupMatchesKey(raw, config.recoveryKey)) return config.recoveryKey;
+  return askRecoveryKey((text) => {
+    const key = parseRecoveryKey(text);
+    if (!key) return { error: 'A chave tem 32 letras e números (8 grupos de 4). Confira o que foi digitado.' };
+    if (!backupMatchesKey(raw, key)) return { error: 'Esta chave não é a deste backup. Confira se é a chave da loja certa.' };
+    return { key };
+  });
+}
+
+/** A pessoa escolheu fechar o sistema no meio da restauração: não é erro do backup. */
+class RestoreAborted extends Error {}
+
+const startFresh = async (detail) => {
+  const { response } = await dialog.showMessageBox({
+    type: 'warning',
+    title: 'V&L Estoque',
+    message: 'Começar sem os dados do backup?',
+    detail,
+    buttons: ['Começar do zero', 'Fechar o sistema'],
+    defaultId: 1,
+    cancelId: 1,
+  });
+  if (response !== 0) throw new RestoreAborted('Restauração não concluída. Abra o sistema de novo para tentar outra vez.');
+};
+
 /** Instalação nova (computador novo ou reinstalação): oferece trazer os dados do último backup. */
 async function offerRestore(config) {
-  const [latest] = [...listBackups(cloudBackupDir(config)), ...listBackups(localBackupDir)].sort(
+  const candidates = [...listBackups(cloudBackupDir(config)), ...listBackups(localBackupDir)].sort(
     (a, b) => b.modifiedAt - a.modifiedAt,
   );
-  if (!latest) return;
+  if (!candidates.length) return;
+  const latest = candidates[0];
   const { response } = await dialog.showMessageBox({
     type: 'question',
     title: 'V&L Estoque',
@@ -306,11 +516,151 @@ async function offerRestore(config) {
     cancelId: 1,
   });
   if (response !== 0) return;
-  setStatus('Restaurando o backup...');
-  await backups.restore(latest.path);
-  restoredFrom = latest.modifiedAt;
-  // Os usuários vieram do backup: a senha provisória gerada nesta instalação não vale.
-  finishFirstAccess(config);
+
+  let key = null; // chave que abriu o backup (reaproveitada nos anteriores, se precisar)
+  for (const [index, candidate] of candidates.entries()) {
+    const older = candidates[index + 1];
+    try {
+      if (candidate.encrypted) {
+        const raw = readFileSync(candidate.path);
+        if (!key || !backupMatchesKey(raw, key)) key = await recoveryKeyFor(candidate.path, config);
+        if (!key) {
+          return await startFresh(
+            'Sem a chave de recuperação não é possível abrir o backup protegido. Se encontrar a chave depois, ' +
+              'apague a pasta de dados do sistema e abra de novo para restaurar.',
+          );
+        }
+      } else {
+        const { response: legacy } = await dialog.showMessageBox({
+          type: 'warning',
+          title: 'V&L Estoque',
+          message: 'Backup do formato antigo, sem proteção',
+          detail:
+            `Backup de ${formatDate(candidate.modifiedAt)}\n\nEste arquivo foi gravado antes da criptografia e não dá para ` +
+            'garantir que ninguém o alterou no Google Drive. Restaure só se tiver certeza de que ninguém mais tem acesso à pasta.',
+          buttons: ['Restaurar mesmo assim', 'Começar do zero'],
+          defaultId: 1,
+          cancelId: 1,
+        });
+        if (legacy !== 0) return;
+      }
+      setStatus('Restaurando o backup...');
+      await backups.restore(candidate.path, key);
+      restoredFrom = candidate.modifiedAt;
+      if (key) {
+        // Mesma chave do computador antigo: o dono já a tem anotada, e a auditoria restaurada continua conferindo.
+        config.recoveryKey = key;
+        config.recoveryKeyConfirmed = true;
+      }
+      // A âncora da auditoria era do banco anterior: o banco restaurado começa a sua.
+      rmSync(auditAnchorPath, { force: true });
+      // Os usuários vieram do backup: a senha provisória gerada nesta instalação não vale.
+      finishFirstAccess(config);
+      return;
+    } catch (error) {
+      if (error instanceof RestoreAborted) throw error;
+      writeLog(`Falha ao restaurar ${candidate.path}: ${error?.stack ?? error}`);
+      const reason =
+        error instanceof BackupTamperedError
+          ? 'O arquivo foi alterado ou está corrompido. Por segurança, ele não foi usado.'
+          : error instanceof BackupKeyError
+            ? 'A chave de recuperação não confere com este backup.'
+            : `${error?.message ?? error}`;
+      const { response: next } = await dialog.showMessageBox({
+        type: 'error',
+        title: 'V&L Estoque',
+        message: 'Não foi possível restaurar este backup',
+        detail: `Backup de ${formatDate(candidate.modifiedAt)}\n${reason}${older ? `\n\nO backup anterior é de ${formatDate(older.modifiedAt)}.` : ''}`,
+        buttons: older ? ['Tentar o backup anterior', 'Começar do zero'] : ['Começar do zero', 'Fechar o sistema'],
+        defaultId: 0,
+        cancelId: 1,
+      });
+      if (older && next === 0) continue;
+      if (!older && next === 0) return;
+      if (!older) throw new RestoreAborted('Restauração não concluída. Abra o sistema de novo para tentar outra vez.');
+      return;
+    }
+  }
+}
+
+// ─── Chave de recuperação ────────────────────────────────────────────────────
+
+/**
+ * Mostra a chave que abre os backups. Sem ela, um backup não pode ser restaurado em outro computador.
+ * Aparece até a pessoa confirmar que guardou; depois, com Ctrl+Shift+K.
+ */
+async function showRecoveryKey(config, { force = false } = {}) {
+  if (!mainWindow || (config.recoveryKeyConfirmed && !force)) return;
+  const formatted = formatRecoveryKey(config.recoveryKey);
+  for (;;) {
+    const { response, checkboxChecked } = await dialog.showMessageBox(mainWindow, {
+      type: 'info',
+      title: 'V&L Estoque',
+      message: 'Anote a chave de recuperação do backup',
+      detail:
+        `${formatted}\n\n` +
+        'Os backups no Google Drive são protegidos por esta chave. Sem ela, não dá para restaurar os dados em ' +
+        'outro computador. Guarde-a fora deste computador (papel no cofre, gerenciador de senhas) e não a mande ' +
+        'por e-mail ou mensagem.\n\nPara ver de novo: Ctrl+Shift+K.',
+      buttons: ['Copiar a chave', 'Continuar'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+      checkboxLabel: 'Guardei a chave em um lugar seguro',
+      checkboxChecked: Boolean(config.recoveryKeyConfirmed),
+    });
+    if (response === 0) {
+      clipboard.writeText(formatted);
+      // Não deixa a chave na área de transferência por muito tempo.
+      setTimeout(() => {
+        if (clipboard.readText() === formatted) clipboard.clear();
+      }, 120_000);
+      continue;
+    }
+    if (checkboxChecked && !config.recoveryKeyConfirmed) {
+      config.recoveryKeyConfirmed = true;
+      saveConfig(config);
+    }
+    return;
+  }
+}
+
+/** Avisa, uma vez, o novo endereço para os celulares (HTTPS) e onde está o certificado para instalar. */
+async function showLanNotice(config) {
+  if (!mainWindow || !lanTls || config.lanHttpsNoticeShown) return;
+  const addresses = lanTls.ips.length ? lanTls.ips.map((ip) => `https://${ip}:${LAN_TLS_PORT}`).join('\n') : '(sem rede local no momento)';
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'info',
+    title: 'V&L Estoque',
+    message: 'Acesso pelo celular agora é protegido (HTTPS)',
+    detail:
+      `Endereço para os outros aparelhos da rede:\n${addresses}\n\n` +
+      'Para o navegador do celular confiar no sistema, instale nele o certificado da loja (uma vez só):\n' +
+      `${lanTls.caFile}\n\n` +
+      'Envie esse arquivo para o celular e abra-o (Android: Configurações › Segurança › Instalar certificado › ' +
+      'Certificado de CA; iPhone: Ajustes › Geral › VPN e Gerenciamento de Dispositivos e depois Ajustes › Geral › ' +
+      'Sobre › Confiança de Certificados). O certificado só vale para este sistema na rede da loja.',
+    buttons: ['Abrir a pasta do certificado', 'OK'],
+    defaultId: 1,
+    cancelId: 1,
+  });
+  if (response === 0) shell.showItemInFolder(lanTls.caFile);
+  config.lanHttpsNoticeShown = true;
+  saveConfig(config);
+}
+
+/** Integração com PDV externo ligada no config.json: mostra a chave uma vez para configurar o outro sistema. */
+async function showIntegrationKey(config) {
+  if (!mainWindow || config.pdvIntegration !== true || config.pdvApiKeyShown) return;
+  await dialog.showMessageBox(mainWindow, {
+    type: 'info',
+    title: 'V&L Estoque',
+    message: 'Integração com PDV externo ligada',
+    detail: `Chave (cabeçalho X-API-Key):\n${config.pdvApiKey}\n\nSó aparelhos da rede local podem usar a integração.`,
+    buttons: ['OK'],
+  });
+  config.pdvApiKeyShown = true;
+  saveConfig(config);
 }
 
 /** Na primeira vez, encontra a pasta do Google Drive (ou pede uma pasta sincronizada). */
@@ -362,7 +712,7 @@ function runBackup(config) {
     const cloudDir = config.backupDir && existsSync(dirname(config.backupDir)) ? config.backupDir : null;
     if (config.backupDir && !cloudDir) writeLog(`Pasta da nuvem indisponível (${config.backupDir}); backup local`);
     try {
-      await backups.backup(cloudDir ?? localBackupDir);
+      await backups.backup(cloudDir ?? localBackupDir, config.recoveryKey);
     } catch (error) {
       writeLog(`Falha no backup: ${error?.stack ?? error}`);
     }
@@ -388,6 +738,15 @@ async function boot() {
         buttons: ['OK'],
       });
     }
+    mainWindow.webContents.on('before-input-event', (event, input) => {
+      if (input.type === 'keyDown' && input.control && input.shift && input.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        void showRecoveryKey(config, { force: true });
+      }
+    });
+    await showRecoveryKey(config);
+    await showLanNotice(config);
+    await showIntegrationKey(config);
     await setupBackupFolder(config);
     void runBackup(config);
     backupTimer = setInterval(() => void runBackup(config), BACKUP_INTERVAL_MS);

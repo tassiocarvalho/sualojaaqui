@@ -118,6 +118,8 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   'sale.discount': 'Concedeu desconto',
   'sale.items-removed': 'Cancelou item(ns) do cupom',
   'sale.price-divergence': 'Venda offline com preço diferente do cadastro',
+  'audit.tampering-detected': 'Auditoria alterada fora do sistema',
+  'audit.chain-start': 'Início da proteção da auditoria',
   'sale.cancel': 'Cancelou venda',
   'sale.abandon': 'Cancelou o cupom inteiro antes de finalizar',
   'sale.reprint': 'Reimprimiu comprovante',

@@ -1,5 +1,6 @@
 import { Body, Controller, Get, Injectable, Module, Param, Post, UseGuards } from '@nestjs/common';
 import { MovementSource, MovementType } from '@prisma/client';
+import { Throttle } from '@nestjs/throttler';
 import { Type } from 'class-transformer';
 import { ArrayMaxSize, ArrayMinSize, IsNumber, IsString, Length, Max, Min, ValidateNested } from 'class-validator';
 import { Public } from '../../common/auth/decorators';
@@ -85,6 +86,8 @@ class PdvIntegrationService {
 
 @Public()
 @UseGuards(ApiKeyGuard)
+// Limite próprio: uma chave vazada não consegue disparar milhares de baixas por minuto.
+@Throttle({ default: { limit: 120, ttl: 60_000 } })
 @Controller('integration/pdv')
 class PdvIntegrationController {
   constructor(private readonly pdv: PdvIntegrationService) {}

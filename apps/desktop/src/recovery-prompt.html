@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+    <title>Chave de recuperação</title>
+    <style>
+      :root { color-scheme: light; font-family: 'Segoe UI', system-ui, sans-serif; }
+      body { margin: 0; padding: 24px 28px; background: #f6f7f9; color: #0f172a; }
+      h1 { margin: 0 0 6px; font-size: 17px; font-weight: 600; }
+      p { margin: 0 0 16px; font-size: 13px; line-height: 1.5; color: #475569; }
+      label { display: block; margin-bottom: 6px; font-size: 13px; font-weight: 600; }
+      input {
+        box-sizing: border-box; width: 100%; height: 42px; padding: 0 12px; border: 1px solid #cbd5e1; border-radius: 6px;
+        font: 600 15px/1 Consolas, 'Cascadia Mono', monospace; letter-spacing: 0.04em; text-transform: uppercase; background: #fff;
+      }
+      input:focus-visible { outline: 2px solid #134337; outline-offset: 1px; border-color: #134337; }
+      #error { min-height: 18px; margin: 8px 0 0; font-size: 13px; color: #b91c1c; }
+      .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+      button { height: 36px; padding: 0 16px; border-radius: 6px; font: 500 13px 'Segoe UI', sans-serif; cursor: pointer; }
+      button:focus-visible { outline: 2px solid #134337; outline-offset: 2px; }
+      .primary { border: 0; background: #134337; color: #fff; }
+      .primary:hover { background: #0e3329; }
+      .secondary { border: 1px solid #cbd5e1; background: #fff; color: #334155; }
+      .secondary:hover { background: #f1f5f9; }
+    </style>
+  </head>
+  <body>
+    <h1>Digite a chave de recuperação</h1>
+    <p>
+      O backup é protegido. Use a chave de 32 letras e números (8 grupos de 4) que apareceu quando o sistema foi instalado
+      no computador antigo.
+    </p>
+    <form id="form" autocomplete="off">
+      <label for="key">Chave de recuperação</label>
+      <input id="key" name="key" spellcheck="false" autocomplete="off" placeholder="Ex.: ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-2345-6789…" maxlength="60" autofocus aria-describedby="error" />
+      <p id="error" role="alert" aria-live="polite"></p>
+      <div class="actions">
+        <button type="button" class="secondary" id="cancel">Não tenho a chave</button>
+        <button type="submit" class="primary">Restaurar</button>
+      </div>
+    </form>
+    <script>
+      // A janela fala com o app pelo título (sem acesso ao Node): "submit:<n>:<chave>" ou "cancel:<n>".
+      let count = 0;
+      const send = (text) => (document.title = `${text.split(':')[0]}:${++count}${text.slice(text.indexOf(':'))}`);
+      document.getElementById('form').addEventListener('submit', (event) => {
+        event.preventDefault();
+        document.getElementById('error').textContent = 'Conferindo…';
+        send(`submit:${document.getElementById('key').value}`);
+      });
+      document.getElementById('cancel').addEventListener('click', () => send('cancel:'));
+      window.showError = (message) => {
+        document.getElementById('error').textContent = message;
+        const input = document.getElementById('key');
+        input.focus();
+        input.select();
+      };
+    </script>
+  </body>
+</html>

@@ -873,6 +873,13 @@ stateDiagram-v2
 | Funcionário desligado | `tokenVersion` derruba as sessões na hora |
 | Mass assignment / SQL injection | DTOs com *whitelist* e consultas parametrizadas |
 | Logotipo malicioso | Só imagens (PNG/JPEG/WebP/SVG) via data URL, até 150 KB, exibidas como `<img>` |
+| Auditoria apagada ou alterada no banco | **Cadeia HMAC-SHA256**: cada registro assina o anterior; o 1º elo fixa os registros antigos; o último elo também fica num arquivo fora do banco (âncora). *Auditoria › Verificar integridade* aponta registro alterado, apagado (no meio ou no fim) ou inserido por fora; ao abrir, o sistema confere a âncora e registra o alerta |
+| Backup lido ou adulterado no Google Drive | Backup **criptografado e autenticado (AES-256-GCM)** com a **chave de recuperação** (mostrada na instalação; *Ctrl+Shift+K* mostra de novo). Arquivo alterado ou chave errada: a restauração recusa. Backups antigos sem proteção são apagados após o primeiro protegido |
+| Segredos no computador | `config.json` com os segredos protegidos pelo **DPAPI do Windows** (só o mesmo usuário, nesta máquina, lê) |
+| Sessão capturada no Wi-Fi | Celulares acessam por **HTTPS** (`https://IP:3031`) com certificado de uma autoridade local restrita a localhost, ao nome do PC e a IPs privados; o HTTP fica só no próprio computador e o cookie é `Secure` |
+| Integração (X-API-Key) abusada | Desligada por padrão no app desktop; quando ligada, só aceita a rede local (ou `PDV_ALLOWED_IPS`) e no máximo 120 chamadas/min |
+| Impressora usada para varrer a rede | Só IPs de rede local e portas 9100–9109, conferidos depois de resolver o nome |
+| Venda offline com preço alterado | Aba *Preço diferente (offline)* na auditoria, com cobrado × cadastro e a diferença |
 | Rastreabilidade | **Auditoria** de vendas, descontos, itens removidos, cancelamentos, sangrias, gaveta, reimpressões, autorizações, logins e configurações |
 | Senha padrão / fraca | Senhas aleatórias na instalação, troca obrigatória no 1º acesso, política mínima |
 | Enumeração de usuários | Mensagem genérica e tempo de resposta igualado |
@@ -1078,7 +1085,9 @@ O app abre em **janela própria** (sem barra de endereço) e já traz tudo embut
 |---|---|
 | Programa instalado | `%LOCALAPPDATA%\Programs\vl-estoque` |
 | Dados do estoque | `%LOCALAPPDATA%\VLEstoque\pgdata` (preservados ao desinstalar) |
-| Segredos gerados na instalação | `%LOCALAPPDATA%\VLEstoque\config.json` (a senha provisória é apagada após o primeiro acesso) |
+| Segredos gerados na instalação | `%LOCALAPPDATA%\VLEstoque\config.json`, protegidos pelo DPAPI do Windows (a senha provisória é apagada após o primeiro acesso). `"pdvIntegration": true` nesse arquivo liga a integração com PDV externo |
+| Certificado para instalar no celular | `%LOCALAPPDATA%\VLEstoque\tls\instalar-no-celular.cer` |
+| Âncora da auditoria | `%LOCALAPPDATA%\VLEstoque\audit-anchor.json` |
 | Logs | `%LOCALAPPDATA%\VLEstoque\logs` |
 | Backups automáticos | `Meu Drive\VL Estoque - Backups` no Google Drive (ou `%LOCALAPPDATA%\VLEstoque\backups` sem o Drive) |
 | Portas usadas | `3030` (sistema) e `5434` (banco, só no próprio computador) |

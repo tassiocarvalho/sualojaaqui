@@ -866,6 +866,10 @@ model AuditLog {
   details   Json?
   ip        String?
   createdAt DateTime @default(now())
+  /// Posição na cadeia de integridade (nula nos registros anteriores a ela).
+  seq       Int?     @unique
+  /// HMAC do registro e do elo anterior: alterar ou apagar um registro quebra a cadeia.
+  hash      String?
 
   @@index([createdAt])
   @@map("audit_logs")

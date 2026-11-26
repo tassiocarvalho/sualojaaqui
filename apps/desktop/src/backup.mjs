@@ -1,18 +1,23 @@
 /**
  * Backup do banco para uma pasta sincronizada com a nuvem (Google Drive para computador).
  *
- * Cada backup é um JSON compactado com todas as tabelas: um arquivo por dia (sobrescrito ao longo
- * do dia), mantendo os últimos 30 dias. A restauração insere os dados no esquema atual, então um
- * backup de uma versão anterior do sistema também pode ser restaurado numa versão mais nova.
+ * Cada backup é um JSON compactado com todas as tabelas, criptografado e autenticado com a chave de
+ * recuperação (ver backup-crypto.mjs): um arquivo por dia (sobrescrito ao longo do dia), mantendo os
+ * últimos 30 dias. Quem tem acesso ao Drive não lê nem altera o conteúdo sem a chave.
+ * A restauração insere os dados no esquema atual, então um backup de uma versão anterior do sistema
+ * também pode ser restaurado numa versão mais nova. Backups antigos (sem proteção) ainda são lidos.
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import pg from 'pg';
+import { decryptBackup, encryptBackup, isEncryptedBackup } from './backup-crypto.mjs';
 
 export const BACKUP_FOLDER_NAME = 'VL Estoque - Backups';
-const FILE_PATTERN = /^vl-estoque-(\d{4}-\d{2}-\d{2})\.json\.gz$/;
+const FILE_PATTERN = /^vl-estoque-(\d{4}-\d{2}-\d{2})\.vlbak$/;
+/** Formato anterior, sem criptografia: só lido na restauração e apagado depois do primeiro backup protegido. */
+const LEGACY_PATTERN = /^vl-estoque-(\d{4}-\d{2}-\d{2})\.json\.gz$/;
 const KEEP_DAYS = 30;
 const FORMAT_VERSION = 1;
 
@@ -32,16 +37,35 @@ export function findGoogleDrive() {
   });
 }
 
-/** Backups da pasta, do mais recente para o mais antigo. */
+/** Backups da pasta, do mais recente para o mais antigo. `encrypted: false` = formato antigo. */
 export function listBackups(dir) {
   if (!dir || !existsSync(dir)) return [];
   return readdirSync(dir)
-    .filter((name) => FILE_PATTERN.test(name))
+    .filter((name) => FILE_PATTERN.test(name) || LEGACY_PATTERN.test(name))
     .map((name) => {
       const path = join(dir, name);
-      return { path, name, modifiedAt: statSync(path).mtime };
+      return { path, name, encrypted: FILE_PATTERN.test(name), modifiedAt: statSync(path).mtime };
     })
     .sort((a, b) => b.modifiedAt - a.modifiedAt);
+}
+
+/**
+ * Lê o conteúdo de um backup. Protegido: exige a chave de recuperação e recusa arquivo alterado.
+ * Formato antigo: lido como está (quem chama avisa o usuário antes).
+ */
+export function readBackup(file, recoveryKey) {
+  const raw = readFileSync(file);
+  const compressed = isEncryptedBackup(raw) ? decryptBackup(raw, recoveryKey) : raw;
+  let payload;
+  try {
+    payload = JSON.parse(gunzipSync(compressed).toString('utf8'));
+  } catch {
+    throw new Error('Arquivo de backup ilegível');
+  }
+  if (payload?.app !== 'vl-estoque' || !payload.tables || typeof payload.tables !== 'object') {
+    throw new Error('Arquivo não é um backup do V&L Estoque');
+  }
+  return payload;
 }
 
 // Datas e horários lidos como o texto exato do banco: convertê-los para Date do JavaScript
@@ -75,7 +99,8 @@ export function createBackupService({ connection, log }) {
     return tables;
   }
 
-  async function backup(dir) {
+  async function backup(dir, recoveryKey) {
+    if (!recoveryKey) throw new Error('Backup sem chave de recuperação');
     const startedAt = Date.now();
     const data = await withClient(async (client) => {
       const tables = await describeTables(client);
@@ -94,15 +119,23 @@ export function createBackupService({ connection, log }) {
 
     mkdirSync(dir, { recursive: true });
     const day = new Date().toLocaleDateString('sv-SE'); // AAAA-MM-DD no fuso local
-    const target = join(dir, `vl-estoque-${day}.json.gz`);
+    const target = join(dir, `vl-estoque-${day}.vlbak`);
     const payload = { format: FORMAT_VERSION, app: 'vl-estoque', createdAt: new Date().toISOString(), tables: data };
     // Grava num temporário e renomeia: o Drive nunca sincroniza um arquivo pela metade.
-    writeFileSync(`${target}.tmp`, gzipSync(JSON.stringify(payload)));
+    writeFileSync(`${target}.tmp`, encryptBackup(gzipSync(JSON.stringify(payload)), recoveryKey));
     renameSync(`${target}.tmp`, target);
 
+    // Os backups do formato antigo ficam legíveis por quem acessa o Drive: saem assim que existe um protegido.
     const cutoff = Date.now() - KEEP_DAYS * 24 * 60 * 60 * 1000;
     for (const old of listBackups(dir)) {
-      if (old.modifiedAt.getTime() < cutoff) unlinkSync(old.path);
+      if (!old.encrypted || old.modifiedAt.getTime() < cutoff) {
+        try {
+          unlinkSync(old.path);
+          if (!old.encrypted) log(`Backup antigo sem proteção apagado: ${old.path}`);
+        } catch (error) {
+          log(`Não foi possível apagar ${old.path}: ${error}`);
+        }
+      }
     }
     const rows = Object.values(data).reduce((sum, list) => sum + list.length, 0);
     log(`Backup salvo em ${target} (${rows} registros, ${Date.now() - startedAt} ms)`);
@@ -110,9 +143,8 @@ export function createBackupService({ connection, log }) {
   }
 
   /** Substitui todos os dados pelos do backup. Roda numa transação: se algo falhar, nada muda. */
-  async function restore(file) {
-    const payload = JSON.parse(gunzipSync(readFileSync(file)).toString('utf8'));
-    if (payload.app !== 'vl-estoque' || !payload.tables) throw new Error('Arquivo não é um backup do V&L Estoque');
+  async function restore(file, recoveryKey) {
+    const payload = readBackup(file, recoveryKey);
 
     await withClient(async (client) => {
       const tables = await describeTables(client);
@@ -124,6 +156,7 @@ export function createBackupService({ connection, log }) {
         for (const [table, rows] of Object.entries(payload.tables)) {
           const columns = tables.get(table);
           if (!columns) continue; // tabela que não existe mais nesta versão
+          if (!Array.isArray(rows)) throw new Error(`Backup inválido: tabela ${table}`);
           for (const row of rows) {
             // Só as colunas que existem hoje; colunas novas ficam com o valor padrão.
             const present = columns.filter((c) => c.name in row);
