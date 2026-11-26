@@ -940,7 +940,8 @@ Prefixo `/api`. Autenticação por cookie de sessão. Quando a ação exige um s
 | `GET` `PUT` · `POST` | `/settings/mail` · `/settings/mail/test` | settings:manage | E-mail de envio (senha criptografada) / teste |
 | `PUT` | `/settings/company` | settings:manage | Dados da empresa e do encarregado |
 | `POST` | `/users/:id/anonymize` | user:manage | Anonimiza um usuário desativado (LGPD) |
-| `GET` | `/audit` | audit:read | Auditoria |
+| `GET` | `/audit` (`?action=sale.price-divergence`) | audit:read | Auditoria (com filtro de vendas offline com preço diferente) |
+| `GET` | `/audit/integrity` | audit:read | Confere a cadeia da auditoria: registros alterados, apagados ou inseridos por fora |
 | `GET` | `/integration/pdv/products/:code/availability` | X-API-Key | PDV consulta estoque |
 | `POST` | `/integration/pdv/sales` | X-API-Key | PDV envia venda (idempotente por `externalId`) |
 | `POST` | `/auth/pin-login` | pública | Troca rápida de operador (usuário + PIN) |
@@ -1009,8 +1010,8 @@ Reenviar o mesmo `id` devolve a mesma venda, sem duplicar.
 | `GET` | `/reports/dashboard` · `/reports/movements` | product:read / report:read | Painel e relatório de estoque |
 | `GET` `POST` `PATCH` | `/users` | user:manage | Usuários |
 | `GET` `PATCH` | `/settings` | — / settings:manage | Configurações (marca, impressão, caixa) |
-| `GET` | `/audit` | audit:read | Auditoria |
-| `GET` `POST` | `/integration/pdv/*` | X-API-Key | Integração com um PDV externo (opcional) |
+| `GET` | `/audit` · `/audit/integrity` | audit:read | Auditoria e conferência de integridade |
+| `GET` `POST` | `/integration/pdv/*` | X-API-Key | Integração com um PDV externo (opcional; só rede local ou `PDV_ALLOWED_IPS`, até 120 chamadas/min) |
 | `GET` · `POST` | `/products/export` · `/products/import` (`dryRun`) | product:read · product:write | Planilha de produtos (CSV) |
 | `GET` `POST` `PATCH` | `/suppliers` · `/suppliers/:id` | purchase:read / purchase:manage | Fornecedores |
 | `PUT` `DELETE` | `/suppliers/:id/products/:productId` · `GET /products/:id/suppliers` | purchase:manage · product:read | Vínculo produto–fornecedor |
@@ -1073,12 +1074,21 @@ O app abre em **janela própria** (sem barra de endereço) e já traz tudo embut
 1. Aparece a tela de carregamento verde: *Iniciando o banco de dados → Atualizando o banco de dados → Iniciando o sistema* (10 a 30 segundos).
 2. **Primeira abertura:** o app **entra sozinho como `admin`** e pede a **senha pessoal, o PIN, o e-mail de recuperação e o aceite do termo de uso**. Ninguém precisa ver a senha provisória.
 3. O **Manual de uso** fica no menu lateral e aparece num aviso de boas-vindas no painel.
-4. Enquanto o app está aberto, o sistema também funciona no navegador em **http://localhost:3030** e no celular (mesma rede) em `http://IP-DO-COMPUTADOR:3030`.
-5. Para fechar, clique no **X**: o app faz o último backup e desliga o banco com segurança. Clicar no atalho com o app aberto só traz a janela para a frente.
+4. **Chave de recuperação do backup:** na primeira abertura aparece uma chave de 32 letras e números (`XXXX-XXXX-…`). **Anote e guarde fora do computador** (papel no cofre ou gerenciador de senhas) e marque *Guardei a chave em um lugar seguro*. Sem ela, o backup não abre em outro computador. Para ver de novo: **Ctrl+Shift+K** com o sistema aberto.
+5. Enquanto o app está aberto, o sistema também funciona no navegador do próprio computador em **http://localhost:3030**. Nos outros aparelhos da rede (celular do estoque, tablet), use **`https://IP-DO-COMPUTADOR:3031`**: o endereço aparece num aviso na primeira vez.
+6. **Certificado no celular (uma vez só):** envie para o aparelho o arquivo `%LOCALAPPDATA%\VLEstoque\tls\instalar-no-celular.cer` e abra-o. Android: *Configurações › Segurança › Instalar certificado › Certificado de CA*. iPhone: instale o perfil em *Ajustes › Geral › VPN e Gerenciamento de Dispositivos* e ative em *Ajustes › Geral › Sobre › Confiança de Certificados*. Sem ele o navegador mostra um aviso de segurança. O certificado só vale para localhost, o nome deste computador e IPs de rede local.
+7. Para fechar, clique no **X**: o app faz o último backup e desliga o banco com segurança. Clicar no atalho com o app aberto só traz a janela para a frente.
+
+#### Computador novo: restaurar o backup
+
+1. Instale o app e entre no Google Drive para computador com a conta da loja.
+2. Ao abrir, o sistema encontra o último backup e pergunta se deseja restaurar.
+3. Digite a **chave de recuperação** anotada na instalação antiga. Se o arquivo tiver sido alterado ou estiver corrompido, ele é recusado e o sistema oferece o backup anterior.
+4. Backups do formato antigo (`.json.gz`, anteriores à criptografia) ainda podem ser restaurados, com um aviso. Depois do primeiro backup protegido (`.vlbak`), os antigos são apagados da pasta.
 
 #### Atualizar e desinstalar
 
-- **Atualizar:** feche o app e instale a versão nova **por cima** (ou use a nova pasta `win-unpacked`). Ao abrir, *Atualizando o banco de dados...* ajusta os dados sozinho.
+- **Atualizar:** feche o app e instale a versão nova **por cima** (ou use a nova pasta `win-unpacked`). Ao abrir, *Atualizando o banco de dados...* ajusta os dados sozinho. Na primeira abertura depois desta versão, os segredos do `config.json` passam a ser protegidos pelo Windows, aparece a chave de recuperação e o acesso dos celulares muda para HTTPS na porta 3031.
 - **Desinstalar:** Configurações do Windows → Aplicativos → **VL Estoque** → Desinstalar. Os dados em `%LOCALAPPDATA%\VLEstoque` são mantidos.
 
 | Item | Onde fica |
@@ -1089,8 +1099,8 @@ O app abre em **janela própria** (sem barra de endereço) e já traz tudo embut
 | Certificado para instalar no celular | `%LOCALAPPDATA%\VLEstoque\tls\instalar-no-celular.cer` |
 | Âncora da auditoria | `%LOCALAPPDATA%\VLEstoque\audit-anchor.json` |
 | Logs | `%LOCALAPPDATA%\VLEstoque\logs` |
-| Backups automáticos | `Meu Drive\VL Estoque - Backups` no Google Drive (ou `%LOCALAPPDATA%\VLEstoque\backups` sem o Drive) |
-| Portas usadas | `3030` (sistema) e `5434` (banco, só no próprio computador) |
+| Backups automáticos (criptografados, `.vlbak`) | `Meu Drive\VL Estoque - Backups` no Google Drive (ou `%LOCALAPPDATA%\VLEstoque\backups` sem o Drive) |
+| Portas usadas | `3030` (sistema, só no próprio computador), `3031` (HTTPS para a rede local) e `5434` (banco, só no próprio computador) |
 
 #### Se não abrir
 
@@ -1098,8 +1108,12 @@ O app abre em **janela própria** (sem barra de endereço) e já traz tudo embut
 |---|---|
 | “Não foi possível iniciar o V&L Estoque” | Abra de novo ou reinicie o computador. A mensagem mostra o arquivo de log com os detalhes |
 | Carregamento demorado | Antivírus podem atrasar a primeira abertura: aguarde até 1 minuto ou adicione a pasta do programa às exceções |
-| Porta 3030 ou 5434 ocupada | Feche o programa que usa a porta ou reinicie o computador |
-| Celular não acessa | No aviso do Firewall do Windows, clique em **Permitir** (redes privadas) |
+| Porta 3030, 3031 ou 5434 ocupada | Feche o programa que usa a porta ou reinicie o computador |
+| Celular não acessa | Use `https://IP-DO-COMPUTADOR:3031` (o endereço antigo `http://…:3030` não vale mais). No aviso do Firewall do Windows, clique em **Permitir** (redes privadas) |
+| Celular mostra “conexão não é particular” | Instale o certificado `instalar-no-celular.cer` (veja *Ao abrir*). Se o IP do computador mudou, o sistema refaz o certificado sozinho e o celular continua confiando |
+| “Não foi possível ler a configuração protegida” | O `config.json` veio de outro computador/usuário ou a senha do Windows foi redefinida pelo administrador. Renomeie a pasta `%LOCALAPPDATA%\VLEstoque`, abra o sistema e restaure o backup com a chave de recuperação |
+| Perdi a chave de recuperação | Com o sistema aberto neste computador, **Ctrl+Shift+K** mostra a chave. Sem o computador e sem a chave, o backup não pode ser aberto |
+| Integração com PDV externo parou | Ela fica desligada por padrão. Adicione `"pdvIntegration": true` ao `config.json` e abra o sistema: a chave aparece uma vez |
 
 
 > ℹ️ O instalador publicado (1.3.1) é a versão só de estoque. Para o aplicativo com a frente de caixa, gere um instalador novo desta branch com `npm run dist`.
@@ -1205,12 +1219,14 @@ No fim do `setup` aparece a **senha provisória do `admin`**. Anote, porque ela 
 | `product-import.spec.ts` | Planilha: cabeçalhos, números em formato brasileiro, validações por linha e modos de importação |
 | `scale.spec.ts` | Etiqueta de balança (EAN-13, prefixo, PLU, preço ou peso) e quantidade que bate com o valor impresso |
 | `document.spec.ts` | Validação de CPF e CNPJ |
+| `audit-chain.spec.ts` | Cadeia da auditoria: JSON canônico (ordem das chaves do jsonb), registro alterado, apagado, trocado de usuário/data e forjado sem a chave |
+| `network.spec.ts` | Rede local × internet × loopback (IPv4, IPv6 e IPv4 em socket IPv6) e lista de IPs da integração |
 
 ```bash
 npm test
 ```
 
-Além dos testes de unidade, cada entrega foi validada ponta a ponta contra um banco isolado (vendas, caixa, compras, pós-venda, balança, kits e financeiro, mais de 240 verificações pela API) e no navegador.
+Além dos testes de unidade, cada entrega foi validada ponta a ponta contra um banco isolado (vendas, caixa, compras, pós-venda, balança, kits e financeiro, mais de 240 verificações pela API) e no navegador. A segurança foi validada no app desktop real, numa pasta isolada: segredos só no bloco do DPAPI, migração do `config.json` antigo, HTTP fechado na rede e HTTPS com a autoridade local, integração desligada, cookie `Secure`, adulteração direta no banco detectada (alteração, registro apagado no fim, inserção por fora e exclusão com o sistema desligado) e restauração do backup criptografado num banco novo, recusando arquivo adulterado e chave errada.
 
 ---
 
@@ -1276,6 +1292,8 @@ O backlog completo, com prioridades, fases e critérios de aceite, está no **[D
 - [x] Fornecedores, notas de entrada pelo XML da NF-e, custo médio e planilha de produtos.
 - [x] Etiqueta de balança e kits/combos.
 - [x] Contas a pagar, fluxo de caixa e resultado do mês (DRE gerencial).
+- [x] Segurança: backup criptografado, segredos no DPAPI, auditoria encadeada, HTTPS na rede local e integração restrita.
+- [ ] Aviso ao gerente no painel quando houver venda offline com preço diferente no dia.
 - [ ] **Comprovante por WhatsApp** e **PIX com QR Code** (estático) no caixa.
 - [ ] **Inventário por contagem** (bipar a loja e ajustar as diferenças) e etiquetas de gôndola.
 - [ ] **Promoções** (preço por período, leve 3 pague 2) e preço por quantidade.
