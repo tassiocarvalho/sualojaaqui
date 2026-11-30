@@ -237,42 +237,48 @@ export class CashService {
     return (await this.summarize(session, db)).expectedCash;
   }
 
+  /**
+   * Resumo do turno. O banco entrega os totais já somados (por situação da venda, forma de pagamento,
+   * tipo de movimento): poucas linhas por maior que seja o turno — o fechamento e a sangria fazem essa
+   * conta com o caixa travado, e quanto mais curta, menos as vendas dos outros caixas esperam.
+   */
   private async summarize(session: { id: string; openingAmount: Prisma.Decimal }, db: Db = this.prisma) {
+    const sessionId = session.id;
     // Em sequência: dentro de uma transação as consultas usam a mesma conexão de qualquer forma.
-    const sales = await db.sale.findMany({
-      where: { sessionId: session.id },
-      select: {
-        status: true,
-        total: true,
-        change: true,
-        payments: { select: { paymentMethodId: true, methodName: true, methodKind: true, amount: true } },
-      },
+    const sales = await db.sale.groupBy({ by: ['status'], where: { sessionId }, _count: true, _sum: { total: true, change: true } });
+    const payments = await db.salePayment.groupBy({
+      by: ['paymentMethodId', 'methodName', 'methodKind'],
+      where: { sale: { sessionId, status: SaleStatus.COMPLETED } },
+      _sum: { amount: true },
     });
-    const movements = await db.cashMovement.findMany({ where: { sessionId: session.id }, select: { type: true, amount: true } });
+    const movements = await db.cashMovement.groupBy({ by: ['type'], where: { sessionId }, _sum: { amount: true } });
     const activeMethods = await db.paymentMethod.findMany({ where: { active: true }, orderBy: [{ position: 'asc' }, { name: 'asc' }] });
-    const receipts = await db.customerReceipt.findMany({
-      where: { sessionId: session.id },
-      select: { paymentMethodId: true, methodName: true, methodKind: true, amount: true },
+    const receipts = await db.customerReceipt.groupBy({
+      by: ['paymentMethodId', 'methodName', 'methodKind'],
+      where: { sessionId },
+      _sum: { amount: true },
     });
-    const refunds = await db.saleReturn.findMany({ where: { sessionId: session.id }, select: { refundMethod: true, total: true } });
+    const refunds = await db.saleReturn.groupBy({ by: ['refundMethod'], where: { sessionId }, _sum: { total: true } });
+
+    const completed = sales.find((s) => s.status === SaleStatus.COMPLETED);
+    const canceled = sales.find((s) => s.status === SaleStatus.CANCELED);
     return summarizeCashSession(
       toNumber(session.openingAmount),
-      sales.map((sale) => ({
-        canceled: sale.status === SaleStatus.CANCELED,
-        total: toNumber(sale.total),
-        change: toNumber(sale.change),
-        payments: sale.payments.map((p) => ({
-          id: p.paymentMethodId,
-          name: p.methodName,
-          kind: p.methodKind,
-          amount: toNumber(p.amount),
-        })),
-      })),
-      movements.map((m) => ({ type: m.type, amount: toNumber(m.amount) })),
+      [
+        {
+          canceled: false,
+          count: completed?._count ?? 0,
+          total: toNumber(completed?._sum.total ?? 0),
+          change: toNumber(completed?._sum.change ?? 0),
+          payments: payments.map((p) => ({ id: p.paymentMethodId, name: p.methodName, kind: p.methodKind, amount: toNumber(p._sum.amount ?? 0) })),
+        },
+        { canceled: true, count: canceled?._count ?? 0, total: 0, change: 0, payments: [] },
+      ],
+      movements.map((m) => ({ type: m.type, amount: toNumber(m._sum.amount ?? 0) })),
       activeMethods.map((m) => ({ id: m.id, name: m.name, kind: m.kind })),
       {
-        receipts: receipts.map((r) => ({ method: { id: r.paymentMethodId, name: r.methodName, kind: r.methodKind }, amount: toNumber(r.amount) })),
-        refunds: refunds.map((r) => ({ refundMethod: r.refundMethod, total: toNumber(r.total) })),
+        receipts: receipts.map((r) => ({ method: { id: r.paymentMethodId, name: r.methodName, kind: r.methodKind }, amount: toNumber(r._sum.amount ?? 0) })),
+        refunds: refunds.map((r) => ({ refundMethod: r.refundMethod, total: toNumber(r._sum.total ?? 0) })),
       },
     );
   }

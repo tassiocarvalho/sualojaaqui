@@ -23,6 +23,8 @@ export interface SessionSale {
   total: number;
   change: number;
   payments: (MethodRef & { amount: number })[];
+  /** Quantas vendas este registro soma (o caixa entrega os totais já agrupados pelo banco). Padrão: 1. */
+  count?: number;
 }
 
 export interface SessionCashMovement {
@@ -92,10 +94,10 @@ export function summarizeCashSession(
 
   for (const sale of sales) {
     if (sale.canceled) {
-      canceledCount++;
+      canceledCount += sale.count ?? 1;
       continue;
     }
-    salesCount++;
+    salesCount += sale.count ?? 1;
     salesTotalCents += toCents(sale.total);
     changeCents += toCents(sale.change);
     for (const payment of sale.payments) {

@@ -29,6 +29,20 @@ describe('summarizeCashSession', () => {
     expect(summary.canceledCount).toBe(1);
   });
 
+  it('totais já agrupados (como o banco entrega) dão o mesmo resumo que as vendas uma a uma', () => {
+    const grouped = [
+      {
+        canceled: false,
+        count: 3,
+        total: 105.7,
+        change: 6.8,
+        payments: [{ ...CASH, amount: 70 }, { ...PIX, amount: 30 }, { ...CREDIT, amount: 12.5 }],
+      },
+      { canceled: true, count: 1, total: 0, change: 0, payments: [] },
+    ];
+    expect(summarizeCashSession(100, grouped, [], [CASH, PIX, CREDIT, DEBIT])).toEqual(summarizeCashSession(100, sales, [], [CASH, PIX, CREDIT, DEBIT]));
+  });
+
   it('ignora vendas canceladas e considera suprimentos e sangrias no dinheiro esperado', () => {
     const summary = summarizeCashSession(100, sales, [
       { type: 'SUPPLY', amount: 50 },

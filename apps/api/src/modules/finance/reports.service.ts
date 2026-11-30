@@ -1,14 +1,15 @@
 import { Injectable } from '@nestjs/common';
-import { MovementType, PayableStatus, PaymentKind, ReceivableStatus, RefundMethod, SaleStatus } from '@prisma/client';
+import { PayableStatus, Prisma, ReceivableStatus, RefundMethod, SaleStatus } from '@prisma/client';
 import { toNumber } from '../../common/decimal';
 import { badRequest } from '../../common/errors';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { MERCHANDISE_CATEGORY } from '../purchases/invoices.service';
 import { addDays, dateOnly, isoDate, localDay, todayIso } from './dates';
-import { buildCashFlow, FlowEvent, netOfFee, settlementDate } from './domain/cash-flow';
+import { buildCashFlow, FlowEvent, settlementDate } from './domain/cash-flow';
 
-/** Formas que não são dinheiro entrando: o vale abate crédito já dado e o fiado vira conta a receber. */
-const NOT_MONEY: PaymentKind[] = [PaymentKind.STORE_CREDIT, PaymentKind.ON_ACCOUNT];
+// Nas consultas abaixo: formas que não são dinheiro entrando ('STORE_CREDIT': o vale abate crédito já dado;
+// 'ON_ACCOUNT': o fiado vira conta a receber). A taxa segue netOfFee (domain/cash-flow.ts): arredondada
+// em cada pagamento, ROUND(centavos × taxa / 100).
 const MAX_DAYS = 366;
 const cents = (value: number) => Math.round(value * 100);
 const reais = (value: number) => value / 100;
@@ -48,28 +49,29 @@ export class FinanceReportsService {
     const salesFrom = bounds(addDays(from, -maxSettlement), to).start;
     const { start, end } = bounds(from, to);
 
-    const [sales, receipts, receivables, payables, refunds] = await Promise.all([
-      this.prisma.sale.findMany({
-        where: { status: SaleStatus.COMPLETED, occurredAt: { gte: salesFrom, lte: end } },
-        select: { occurredAt: true, change: true, payments: { select: { paymentMethodId: true, methodName: true, methodKind: true, amount: true } } },
+    // As somas são feitas no banco: chegam aqui algumas linhas por forma de pagamento e intervalo de 15 minutos,
+    // não uma por venda. O dia local é decidido aqui (no fuso do computador da loja), e todo fuso real é
+    // múltiplo de 15 minutos — o intervalo nunca atravessa a meia-noite local.
+    const [sales, receipts, receivables, overdueReceivables, payablesPaid, payablesOpen, overduePayables, refunds] = await Promise.all([
+      this.salesBySlot(salesFrom, end),
+      this.receiptsBySlot(salesFrom, end),
+      this.prisma.receivable.groupBy({
+        by: ['dueDate'],
+        where: { status: ReceivableStatus.OPEN, dueDate: { gte: dateOnly(today), lte: dateOnly(to) } },
+        _sum: { amount: true, paidAmount: true },
       }),
-      this.prisma.customerReceipt.findMany({
-        where: { occurredAt: { gte: salesFrom, lte: end } },
-        select: { occurredAt: true, amount: true, paymentMethodId: true, methodName: true },
+      this.prisma.receivable.aggregate({ where: { status: ReceivableStatus.OPEN, dueDate: { lt: dateOnly(today) } }, _sum: { amount: true, paidAmount: true } }),
+      this.prisma.$queryRaw<{ day: Date; category: string; total: Prisma.Decimal }[]>`
+        SELECT p."paidAt" AS day, c.name AS category, SUM(COALESCE(p."paidAmount", p.amount)) AS total
+        FROM payables p JOIN expense_categories c ON c.id = p."categoryId"
+        WHERE p.status = 'PAID' AND p."paidAt" BETWEEN ${from}::date AND ${to}::date
+        GROUP BY 1, 2`,
+      this.prisma.payable.groupBy({
+        by: ['dueDate', 'categoryId'],
+        where: { status: PayableStatus.OPEN, dueDate: { gte: dateOnly(today), lte: dateOnly(to) } },
+        _sum: { amount: true },
       }),
-      this.prisma.receivable.findMany({
-        where: { status: ReceivableStatus.OPEN },
-        select: { dueDate: true, amount: true, paidAmount: true },
-      }),
-      this.prisma.payable.findMany({
-        where: {
-          OR: [
-            { status: PayableStatus.PAID, paidAt: { gte: dateOnly(from), lte: dateOnly(to) } },
-            { status: PayableStatus.OPEN },
-          ],
-        },
-        select: { status: true, dueDate: true, paidAt: true, amount: true, paidAmount: true, category: { select: { name: true } } },
-      }),
+      this.prisma.payable.aggregate({ where: { status: PayableStatus.OPEN, dueDate: { lt: dateOnly(today) } }, _sum: { amount: true } }),
       this.prisma.saleReturn.findMany({
         where: { createdAt: { gte: start, lte: end }, refundMethod: { in: [RefundMethod.CASH, RefundMethod.ORIGINAL] } },
         select: { createdAt: true, total: true },
@@ -78,52 +80,33 @@ export class FinanceReportsService {
 
     const events: FlowEvent[] = [];
     let feesCents = 0;
-    for (const sale of sales) {
-      const day = localDay(sale.occurredAt);
-      let change = cents(toNumber(sale.change));
-      for (const payment of sale.payments) {
-        if (NOT_MONEY.includes(payment.methodKind)) continue;
-        let amount = cents(toNumber(payment.amount));
-        // O troco sai do dinheiro entregue.
-        if (payment.methodKind === PaymentKind.CASH && change > 0) {
-          const used = Math.min(change, amount);
-          amount -= used;
-          change -= used;
-        }
-        const method = methodById.get(payment.paymentMethodId);
-        const net = netOfFee(amount, toNumber(method?.feePercent));
-        feesCents += amount - net;
-        events.push({ date: settlementDate(day, method?.settlementDays ?? 0), cents: net, direction: 'IN', category: `Vendas · ${payment.methodName}` });
-      }
-    }
-    for (const receipt of receipts) {
-      const method = methodById.get(receipt.paymentMethodId);
-      const amount = cents(toNumber(receipt.amount));
+    for (const row of sales) {
+      const method = methodById.get(row.methodId);
+      feesCents += Number(row.fee);
       events.push({
-        date: settlementDate(localDay(receipt.occurredAt), method?.settlementDays ?? 0),
-        cents: netOfFee(amount, toNumber(method?.feePercent)),
+        date: settlementDate(localDay(row.slot), method?.settlementDays ?? 0),
+        cents: Number(row.net),
         direction: 'IN',
-        category: 'Fiado recebido',
+        category: `Vendas · ${row.methodName}`,
       });
     }
-
-    let overdueReceivables = 0;
-    for (const r of receivables) {
-      const balance = cents(toNumber(r.amount)) - cents(toNumber(r.paidAmount));
-      const due = isoDate(r.dueDate)!;
-      if (due < today) overdueReceivables += balance;
-      else events.push({ date: due, cents: balance, direction: 'IN', category: 'Fiado a receber' });
+    for (const row of receipts) {
+      const method = methodById.get(row.methodId);
+      events.push({ date: settlementDate(localDay(row.slot), method?.settlementDays ?? 0), cents: Number(row.net), direction: 'IN', category: 'Fiado recebido' });
+    }
+    for (const row of receivables) {
+      const balance = cents(toNumber(row._sum.amount ?? 0)) - cents(toNumber(row._sum.paidAmount ?? 0));
+      events.push({ date: isoDate(row.dueDate)!, cents: balance, direction: 'IN', category: 'Fiado a receber' });
     }
 
-    let overduePayables = 0;
-    for (const p of payables) {
-      if (p.status === PayableStatus.PAID) {
-        events.push({ date: isoDate(p.paidAt)!, cents: cents(toNumber(p.paidAmount ?? p.amount)), direction: 'OUT', category: p.category.name });
-        continue;
-      }
-      const due = isoDate(p.dueDate)!;
-      if (due < today) overduePayables += cents(toNumber(p.amount));
-      else events.push({ date: due, cents: cents(toNumber(p.amount)), direction: 'OUT', category: p.category.name });
+    const categoryNames = new Map(
+      (await this.prisma.expenseCategory.findMany({ where: { id: { in: payablesOpen.map((p) => p.categoryId) } }, select: { id: true, name: true } })).map((c) => [c.id, c.name]),
+    );
+    for (const row of payablesPaid) {
+      events.push({ date: isoDate(row.day)!, cents: cents(toNumber(row.total)), direction: 'OUT', category: row.category });
+    }
+    for (const row of payablesOpen) {
+      events.push({ date: isoDate(row.dueDate)!, cents: cents(toNumber(row._sum.amount ?? 0)), direction: 'OUT', category: categoryNames.get(row.categoryId) ?? '' });
     }
     for (const r of refunds) {
       events.push({ date: localDay(r.createdAt), cents: cents(toNumber(r.total)), direction: 'OUT', category: 'Devoluções a clientes' });
@@ -134,9 +117,55 @@ export class FinanceReportsService {
       period: { from, to },
       today,
       ...flow,
-      overdue: { receivables: reais(overdueReceivables), payables: reais(overduePayables) },
+      overdue: {
+        receivables: reais(cents(toNumber(overdueReceivables._sum.amount ?? 0)) - cents(toNumber(overdueReceivables._sum.paidAmount ?? 0))),
+        payables: reais(cents(toNumber(overduePayables._sum.amount ?? 0))),
+      },
       cardFees: reais(feesCents),
     };
+  }
+
+  /**
+   * Vendas por intervalo de 15 minutos e forma de pagamento, já pelo líquido. Mesmas regras de antes,
+   * feitas pelo banco: fiado e vale não são dinheiro entrando; o troco sai do dinheiro entregue (dos
+   * pagamentos em dinheiro da venda, na ordem); a taxa da forma é arredondada em cada pagamento.
+   */
+  private salesBySlot(fromTime: Date, toTime: Date) {
+    return this.prisma.$queryRaw<{ slot: Date; methodId: string; methodName: string; net: Prisma.Decimal; fee: Prisma.Decimal }[]>`
+      WITH pay AS (
+        SELECT s.id AS sale_id, p.id AS payment_id, s."occurredAt" AS at, ROUND(s."change" * 100) AS change_cents,
+               p."paymentMethodId" AS method_id, p."methodName" AS method_name, p."methodKind"::text AS kind,
+               ROUND(p.amount * 100) AS cents
+        FROM sales s JOIN sale_payments p ON p."saleId" = s.id
+        WHERE s.status = 'COMPLETED'
+          AND s."occurredAt" BETWEEN (${fromTime.toISOString()}::timestamptz AT TIME ZONE 'UTC') AND (${toTime.toISOString()}::timestamptz AT TIME ZONE 'UTC')
+          AND p."methodKind" NOT IN ('STORE_CREDIT', 'ON_ACCOUNT')
+      ),
+      net AS (
+        SELECT pay.*,
+          cents - CASE WHEN kind = 'CASH' THEN GREATEST(0, LEAST(cents, change_cents - COALESCE(
+            SUM(cents) FILTER (WHERE kind = 'CASH') OVER (PARTITION BY sale_id ORDER BY payment_id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0)))
+          ELSE 0 END AS amount
+        FROM pay
+      ),
+      charged AS (
+        SELECT net.*, ROUND(net.amount * COALESCE(m."feePercent", 0) / 100) AS fee
+        FROM net LEFT JOIN payment_methods m ON m.id = net.method_id
+      )
+      SELECT date_bin('15 minutes', at, TIMESTAMP '2000-01-01') AS slot, method_id AS "methodId", method_name AS "methodName",
+             SUM(amount - fee) AS net, SUM(fee) AS fee
+      FROM charged
+      GROUP BY 1, 2, 3`;
+  }
+
+  /** Recebimentos do fiado por intervalo de 15 minutos e forma, pelo líquido (taxa por recebimento). */
+  private receiptsBySlot(fromTime: Date, toTime: Date) {
+    return this.prisma.$queryRaw<{ slot: Date; methodId: string; net: Prisma.Decimal }[]>`
+      SELECT date_bin('15 minutes', r."occurredAt", TIMESTAMP '2000-01-01') AS slot, r."paymentMethodId" AS "methodId",
+             SUM(ROUND(r.amount * 100) - ROUND(ROUND(r.amount * 100) * COALESCE(m."feePercent", 0) / 100)) AS net
+      FROM customer_receipts r LEFT JOIN payment_methods m ON m.id = r."paymentMethodId"
+      WHERE r."occurredAt" BETWEEN (${fromTime.toISOString()}::timestamptz AT TIME ZONE 'UTC') AND (${toTime.toISOString()}::timestamptz AT TIME ZONE 'UTC')
+      GROUP BY 1, 2`;
   }
 
   /**
@@ -147,30 +176,39 @@ export class FinanceReportsService {
   async result(query: { from?: string; to?: string }) {
     const { from, to } = this.period(query.from, query.to);
     const { start, end } = bounds(from, to);
-    const methods = await this.prisma.paymentMethod.findMany();
-    const feeById = new Map(methods.map((m) => [m.id, toNumber(m.feePercent)]));
+    const startUtc = start.toISOString();
+    const endUtc = end.toISOString();
+    // Somas no banco (cada parcela arredondada como antes, item a item e pagamento a pagamento):
+    // o período inteiro vira poucas linhas, em vez de todas as vendas com itens e pagamentos.
+    const inPeriod = (column: Prisma.Sql) =>
+      Prisma.sql`${column} BETWEEN (${startUtc}::timestamptz AT TIME ZONE 'UTC') AND (${endUtc}::timestamptz AT TIME ZONE 'UTC')`;
+    const sum = (rows: { total: Prisma.Decimal | null }[]) => Number(rows[0]?.total ?? 0);
 
-    const [sales, returns, losses, payables, openReceivables] = await Promise.all([
-      this.prisma.sale.findMany({
+    const [salesTotals, cmvRows, feeRows, returnsTotals, returnedCostRows, lossRows, payables, openReceivables] = await Promise.all([
+      this.prisma.sale.aggregate({
         where: { status: SaleStatus.COMPLETED, occurredAt: { gte: start, lte: end } },
-        select: {
-          grossTotal: true,
-          itemsDiscount: true,
-          orderDiscount: true,
-          total: true,
-          change: true,
-          items: { select: { unitCost: true, quantity: true } },
-          payments: { select: { paymentMethodId: true, methodKind: true, amount: true } },
-        },
+        _sum: { grossTotal: true, itemsDiscount: true, orderDiscount: true, total: true },
+        _count: true,
       }),
-      this.prisma.saleReturn.findMany({
-        where: { createdAt: { gte: start, lte: end } },
-        select: { total: true, items: { select: { unitCost: true, quantity: true, restock: true } } },
-      }),
-      this.prisma.stockMovement.findMany({
-        where: { type: MovementType.OUT_LOSS, occurredAt: { gte: start, lte: end } },
-        select: { quantity: true, product: { select: { costPrice: true } } },
-      }),
+      this.prisma.$queryRaw<{ total: Prisma.Decimal | null }[]>`
+        SELECT SUM(ROUND(i."unitCost" * i.quantity * 100)) AS total
+        FROM sale_items i JOIN sales s ON s.id = i."saleId"
+        WHERE s.status = 'COMPLETED' AND ${inPeriod(Prisma.sql`s."occurredAt"`)}`,
+      // Taxa das formas que não são dinheiro na mão (cartão, PIX...): fiado, vale e dinheiro não têm taxa.
+      this.prisma.$queryRaw<{ total: Prisma.Decimal | null }[]>`
+        SELECT SUM(ROUND(ROUND(p.amount * 100) * COALESCE(m."feePercent", 0) / 100)) AS total
+        FROM sale_payments p JOIN sales s ON s.id = p."saleId" LEFT JOIN payment_methods m ON m.id = p."paymentMethodId"
+        WHERE s.status = 'COMPLETED' AND ${inPeriod(Prisma.sql`s."occurredAt"`)}
+          AND p."methodKind" NOT IN ('STORE_CREDIT', 'ON_ACCOUNT', 'CASH')`,
+      this.prisma.saleReturn.aggregate({ where: { createdAt: { gte: start, lte: end } }, _sum: { total: true } }),
+      this.prisma.$queryRaw<{ total: Prisma.Decimal | null }[]>`
+        SELECT SUM(ROUND(i."unitCost" * i.quantity * 100)) AS total
+        FROM sale_return_items i JOIN sale_returns r ON r.id = i."returnId"
+        WHERE i.restock AND ${inPeriod(Prisma.sql`r."createdAt"`)}`,
+      this.prisma.$queryRaw<{ total: Prisma.Decimal | null }[]>`
+        SELECT SUM(ROUND(p."costPrice" * m.quantity * 100)) AS total
+        FROM stock_movements m JOIN products p ON p.id = m."productId"
+        WHERE m.type = 'OUT_LOSS' AND ${inPeriod(Prisma.sql`m."occurredAt"`)}`,
       this.prisma.payable.findMany({
         where: { status: { not: PayableStatus.CANCELED }, dueDate: { gte: dateOnly(from), lte: dateOnly(to) } },
         select: { amount: true, paidAmount: true, status: true, category: { select: { name: true, code: true } } },
@@ -178,28 +216,14 @@ export class FinanceReportsService {
       this.prisma.receivable.aggregate({ where: { status: ReceivableStatus.OPEN }, _sum: { amount: true, paidAmount: true } }),
     ]);
 
-    let grossCents = 0;
-    let discountCents = 0;
-    let revenueCents = 0;
-    let cmvCents = 0;
-    let feesCents = 0;
-    for (const sale of sales) {
-      grossCents += cents(toNumber(sale.grossTotal));
-      discountCents += cents(toNumber(sale.itemsDiscount)) + cents(toNumber(sale.orderDiscount));
-      revenueCents += cents(toNumber(sale.total));
-      cmvCents += sale.items.reduce((sum, i) => sum + Math.round(toNumber(i.unitCost) * toNumber(i.quantity) * 100), 0);
-      for (const p of sale.payments) {
-        if (NOT_MONEY.includes(p.methodKind) || p.methodKind === PaymentKind.CASH) continue;
-        const amount = cents(toNumber(p.amount));
-        feesCents += amount - netOfFee(amount, feeById.get(p.paymentMethodId) ?? 0);
-      }
-    }
-    const returnsCents = returns.reduce((sum, r) => sum + cents(toNumber(r.total)), 0);
-    const returnedCostCents = returns.reduce(
-      (sum, r) => sum + r.items.filter((i) => i.restock).reduce((s, i) => s + Math.round(toNumber(i.unitCost) * toNumber(i.quantity) * 100), 0),
-      0,
-    );
-    const lossesCents = losses.reduce((sum, m) => sum + Math.round(toNumber(m.product.costPrice) * toNumber(m.quantity) * 100), 0);
+    const grossCents = cents(toNumber(salesTotals._sum.grossTotal ?? 0));
+    const discountCents = cents(toNumber(salesTotals._sum.itemsDiscount ?? 0)) + cents(toNumber(salesTotals._sum.orderDiscount ?? 0));
+    const revenueCents = cents(toNumber(salesTotals._sum.total ?? 0));
+    const cmvCents = sum(cmvRows);
+    const feesCents = sum(feeRows);
+    const returnsCents = cents(toNumber(returnsTotals._sum.total ?? 0));
+    const returnedCostCents = sum(returnedCostRows);
+    const lossesCents = sum(lossRows);
 
     const expenses = new Map<string, number>();
     let purchasesCents = 0;
@@ -221,7 +245,7 @@ export class FinanceReportsService {
 
     return {
       period: { from, to },
-      salesCount: sales.length,
+      salesCount: salesTotals._count,
       lines: {
         grossSales: reais(grossCents),
         discounts: reais(discountCents),
