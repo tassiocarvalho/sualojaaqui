@@ -65,22 +65,27 @@ class PdvIntegrationService {
     };
   }
 
+  /**
+   * Baixa todos os itens da venda numa transação só: se um item falhar (código desconhecido, saldo
+   * insuficiente, kit), nada é baixado e o PDV pode reenviar a venda inteira depois.
+   * Os ids das movimentações vêm do externalId e da posição do item, então o reenvio não duplica.
+   */
   async registerSale({ externalId, items }: RegisterSaleDto) {
-    const results = [];
-    for (const [index, item] of items.entries()) {
-      const product = await this.products.lookup(item.code);
-      const { movement, duplicated } = await this.stock.register({
-        id: deterministicUuid(`pdv:${externalId}:${index}`),
-        productId: product.id,
-        type: MovementType.OUT_SALE,
-        quantity: item.quantity,
-        note: `Venda PDV ${externalId}`,
-        source: MovementSource.PDV,
-        userId: null,
-      });
-      results.push({ code: item.code, balanceAfter: movement.balanceAfter, duplicated });
-    }
-    return { externalId, items: results };
+    const productIds = await this.products.lookupMany(items.map((item) => item.code));
+    const commands = items.map((item, index) => ({
+      id: deterministicUuid(`pdv:${externalId}:${index}`),
+      productId: productIds.get(item.code)!,
+      type: MovementType.OUT_SALE,
+      quantity: item.quantity,
+      note: `Venda PDV ${externalId}`,
+      source: MovementSource.PDV,
+      userId: null,
+    }));
+    const { results } = await this.stock.registerBatch(commands);
+    return {
+      externalId,
+      items: commands.map((command, index) => ({ code: items[index].code, ...results.get(command.id)! })),
+    };
   }
 }
 

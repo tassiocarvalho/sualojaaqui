@@ -3,7 +3,7 @@ import { MovementSource, MovementType, Prisma, PurchaseRequestStatus } from '@pr
 import { toNumber } from '../../common/decimal';
 import { AppException, badRequest, ErrorCode, notFound } from '../../common/errors';
 import { Paginated, toSkipTake } from '../../common/pagination';
-import { compareIds } from '../../common/prisma/locks';
+import { compareIds, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { needsReorder, suggestOrderQuantity } from '../products/domain/replenishment';
 import { productInclude, toProductView } from '../products/product.view';
@@ -80,6 +80,23 @@ export class StockService {
   }
 
   /**
+   * Várias movimentações gravadas juntas (ou nenhuma), em transação própria — usada pela integração
+   * com PDV externo. Idempotente pelo id de cada movimentação: o reenvio devolve as já gravadas.
+   */
+  async registerBatch(commands: (RegisterMovementCommand & { id: string })[]) {
+    const settings = await this.settings.get();
+    const options = { allowNegative: settings.allowNegativeStock, coverageDays: settings.orderCoverageDays };
+    const run = () => transactionWithRetry(this.prisma, (tx) => this.registerManyInTransaction(tx, commands, options));
+    try {
+      return await run();
+    } catch (error) {
+      // O mesmo lote chegou duas vezes ao mesmo tempo: o outro já gravou, então agora tudo é reenvio.
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') return run();
+      throw error;
+    }
+  }
+
+  /**
    * Mesma regra do `register`, dentro de uma transação já aberta — usada pelo caixa:
    * a venda e a baixa de todos os itens são gravadas juntas (ou nada é gravado).
    */
@@ -128,18 +145,23 @@ export class StockService {
    *  - um UPDATE … RETURNING por linha, em ordem crescente de produto: duas vendas com os mesmos
    *    itens em ordens diferentes travam as linhas na mesma sequência e nunca entram em deadlock;
    *  - um único INSERT das movimentações e, se preciso, um das solicitações de pedido.
+   * Devolve, por id, o saldo depois da movimentação e se ela já existia (reenvio).
    */
   async registerManyInTransaction(
     tx: Tx,
     commands: (RegisterMovementCommand & { id: string })[],
     options: { allowNegative: boolean; coverageDays: number; allowTrashed?: boolean },
   ) {
-    if (!commands.length) return { registered: 0 };
-    const already = await tx.stockMovement.findMany({ where: { id: { in: commands.map((c) => c.id) } }, select: { id: true } });
-    const done = new Set(already.map((m) => m.id));
+    const results = new Map<string, { balanceAfter: number; duplicated: boolean }>();
+    if (!commands.length) return { registered: 0, results };
+    const already = await tx.stockMovement.findMany({
+      where: { id: { in: commands.map((c) => c.id) } },
+      select: { id: true, balanceAfter: true },
+    });
+    for (const m of already) results.set(m.id, { balanceAfter: toNumber(m.balanceAfter), duplicated: true });
     // sort é estável: linhas do mesmo produto mantêm a ordem original.
-    const pending = commands.filter((c) => !done.has(c.id)).sort((a, b) => compareIds(a.productId, b.productId));
-    if (!pending.length) return { registered: 0 };
+    const pending = commands.filter((c) => !results.has(c.id)).sort((a, b) => compareIds(a.productId, b.productId));
+    if (!pending.length) return { registered: 0, results };
 
     const now = new Date();
     const movements: Prisma.StockMovementCreateManyInput[] = [];
@@ -158,11 +180,12 @@ export class StockService {
         userId: command.userId,
         occurredAt: command.occurredAt ?? now,
       });
+      results.set(command.id, { balanceAfter: toNumber(row.currentStock), duplicated: false });
       if (!entry) afterExit.set(row.id, row);
     }
     await tx.stockMovement.createMany({ data: movements });
     await this.createPurchaseRequestsIfNeeded(tx, [...afterExit.values()], options.coverageDays);
-    return { registered: movements.length };
+    return { registered: movements.length, results };
   }
 
   async list(query: ListMovementsQueryDto): Promise<Paginated<ReturnType<typeof toMovementView>>> {

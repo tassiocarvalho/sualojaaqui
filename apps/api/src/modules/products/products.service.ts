@@ -73,6 +73,27 @@ export class ProductsService {
     return toProductView(product);
   }
 
+  /**
+   * Mesma busca do `lookup` para vários códigos numa consulta só. Devolve o id do produto de cada
+   * código (o código de barras tem prioridade sobre o SKU) e recusa com 404 o primeiro que não existir.
+   */
+  async lookupMany(codes: string[]): Promise<Map<string, string>> {
+    const unique = [...new Set(codes)];
+    const rows = await this.prisma.product.findMany({
+      where: { deletedAt: null, OR: [{ barcode: { in: unique } }, { sku: { in: unique.map((c) => c.toUpperCase()) } }] },
+      select: { id: true, sku: true, barcode: true },
+    });
+    const byBarcode = new Map(rows.filter((r) => r.barcode).map((r) => [r.barcode!, r.id]));
+    const bySku = new Map(rows.map((r) => [r.sku, r.id]));
+    const found = new Map<string, string>();
+    for (const code of unique) {
+      const id = byBarcode.get(code) ?? bySku.get(code.toUpperCase());
+      if (!id) throw notFound(`Produto com código "${code}"`);
+      found.set(code, id);
+    }
+    return found;
+  }
+
   async create(dto: CreateProductDto, actor: Actor): Promise<ProductView> {
     const { initialStock: rawStock = 0, components, ...input } = dto;
     const isKit = input.isKit ?? false;
