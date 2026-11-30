@@ -1,2 +1,16 @@
-*.sh text eol=lf
-*.yml text eol=lf
+# Texto sempre com LF no repositório e na pasta de trabalho (Windows, Linux e CI iguais).
+* text=auto eol=lf
+
+# Scripts do Windows precisam de CRLF para o cmd.exe.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binários: nunca converter.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.pdf binary
+*.woff binary
+*.woff2 binary
