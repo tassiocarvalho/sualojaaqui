@@ -27,7 +27,11 @@ export function kitSummary(components: ComponentRow[]) {
     stock: toNumber(c.component.currentStock),
     costPrice: toNumber(c.component.costPrice),
   }));
-  const available = items.length ? Math.max(0, Math.floor(Math.min(...items.map((i) => (i.quantity > 0 ? i.stock / i.quantity : 0))))) : 0;
+  // Item na lixeira: a venda do kit seria recusada na baixa, então o kit não está disponível.
+  // (Mesma conta dos filtros de estoque: ProductsService.unavailableKitIds.)
+  const trashed = components.some((c) => c.component.deletedAt !== null);
+  const available =
+    items.length && !trashed ? Math.max(0, Math.floor(Math.min(...items.map((i) => (i.quantity > 0 ? i.stock / i.quantity : 0))))) : 0;
   const cost = Math.round(items.reduce((sum, i) => sum + i.costPrice * i.quantity, 0) * 10_000) / 10_000;
   return { items, available, cost };
 }

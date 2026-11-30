@@ -24,10 +24,11 @@ import { formatMoney, formatNumber, formatQuantity } from '@/lib/format';
 import { ROLE_LABELS, UNIT_SHORT } from '@/lib/labels';
 import { P } from '@/lib/permissions';
 import { formatDocument } from '@/lib/document';
-import type { CashSession, Discount, Paginated, PaymentMethod, Sale, StoreCredit } from '@/lib/types';
+import type { CashSession, Discount, PaymentMethod, Sale, StoreCredit } from '@/lib/types';
 import { useAuth } from '../auth/AuthProvider';
 import { useSupervisorAuthorization } from '../auth/SupervisorAuthProvider';
 import { useBranding } from '../branding/BrandingProvider';
+import { downloadAll, mergeById } from '../offline/download-all';
 import { customersCache, type CachedCustomer, type CatalogItem, type SalePayload } from '../offline/offline-store';
 import { useOffline } from '../offline/OfflineProvider';
 import { PendingQueueModal } from '../offline/PendingQueueModal';
@@ -88,13 +89,9 @@ function beep(kind: 'ok' | 'error') {
 
 /** Guarda no aparelho os clientes ativos (nome e documento), para identificar o cliente sem internet. */
 async function refreshCustomers() {
-  const items: CachedCustomer[] = [];
-  for (let page = 1; page <= 50; page++) {
-    const result = await http.get<Paginated<CachedCustomer>>('/customers', { page, pageSize: 100, status: 'active' });
-    items.push(...result.items.map(({ id, name, document, phone }) => ({ id, name, document, phone })));
-    if (page * result.pageSize >= result.total) break;
-  }
-  await customersCache.save(items);
+  const { items, complete } = await downloadAll<CachedCustomer>('/customers', { status: 'active' }, 50);
+  const fresh = items.map(({ id, name, document, phone }) => ({ id, name, document, phone }));
+  await customersCache.save(complete ? fresh : mergeById(await customersCache.all(), fresh));
 }
 
 /** Monta a venda para exibir/imprimir quando ela foi registrada sem internet. */

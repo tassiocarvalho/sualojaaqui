@@ -770,8 +770,12 @@ export interface CustomerReceipt {
 
 export interface CustomerStatement {
   credit: Omit<CreditInfo, 'installments'>;
+  /** Todas as em aberto + as 100 mais recentes já pagas ou canceladas. */
   receivables: Receivable[];
+  /** Os 50 mais recentes. */
   receipts: CustomerReceipt[];
+  hiddenClosedReceivables: number;
+  hiddenReceipts: number;
 }
 
 export interface ReceivablesSummary {

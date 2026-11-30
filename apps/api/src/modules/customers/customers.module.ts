@@ -182,7 +182,8 @@ export class CustomersService {
       }),
     };
     const [items, total] = await this.prisma.$transaction([
-      this.prisma.customer.findMany({ where, orderBy: { name: 'asc' }, ...toSkipTake(query) }),
+      // Desempate pelo id: a cópia offline percorre todas as páginas sem pular nem repetir.
+      this.prisma.customer.findMany({ where, orderBy: [{ name: 'asc' }, { id: 'asc' }], ...toSkipTake(query) }),
       this.prisma.customer.count({ where }),
     ]);
     return { items: items.map(toCustomerView), total, page: query.page, pageSize: query.pageSize };

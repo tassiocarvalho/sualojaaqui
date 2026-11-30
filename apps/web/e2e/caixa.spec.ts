@@ -89,6 +89,21 @@ test('sem internet a venda fica no computador e sobe sozinha quando a conexão v
   await expect(page.getByText(/salva offline/i).first()).toBeVisible();
   expect(await salesCount()).toBe(1);
 
+  // A internet volta mas o servidor responde com um erro passageiro (500): a venda continua na fila,
+  // sem marca de erro...
+  let failures = 0;
+  await page.route('**/api/sales', (route) =>
+    route.request().method() === 'POST' && failures++ < 1
+      ? route.fulfill({ status: 500, json: { statusCode: 500, message: 'Erro interno' } })
+      : route.fallback(),
+  );
+  await page.context().setOffline(false);
+  await expect.poll(() => failures).toBeGreaterThanOrEqual(1);
+  expect(await salesCount()).toBe(1);
+  await page.unroute('**/api/sales');
+
+  // ...e sobe sozinha no próximo envio automático, sem ninguém pedir.
+  await page.context().setOffline(true);
   await page.context().setOffline(false);
   await expect.poll(salesCount, { timeout: 30_000 }).toBe(2);
   await expect.poll(stock).toBe(PRODUCT.stock - 3);

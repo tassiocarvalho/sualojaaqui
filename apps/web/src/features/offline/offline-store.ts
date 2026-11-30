@@ -61,6 +61,7 @@ export const outbox = {
   },
   add: (movement: PendingMovement) => set(movement.id, movement, outboxStore),
   remove: (id: string) => del(id, outboxStore),
+  has: async (id: string) => (await get(id, outboxStore)) !== undefined,
   async markError(id: string, error: string) {
     const current = await get<PendingMovement>(id, outboxStore);
     if (current) await set(id, { ...current, error }, outboxStore);
@@ -74,6 +75,7 @@ export const salesOutbox = {
   },
   add: (sale: PendingSale) => set(sale.id, sale, salesStore),
   remove: (id: string) => del(id, salesStore),
+  has: async (id: string) => (await get(id, salesStore)) !== undefined,
   async markError(id: string, error: string) {
     const current = await get<PendingSale>(id, salesStore);
     if (current) await set(id, { ...current, error }, salesStore);
@@ -112,6 +114,7 @@ const CUSTOMERS_KEY = 'customers';
 
 export const customersCache = {
   save: (items: CachedCustomer[]) => set(CUSTOMERS_KEY, items, catalogStore),
+  all: async () => (await get<CachedCustomer[]>(CUSTOMERS_KEY, catalogStore)) ?? [],
   clear: () => del(CUSTOMERS_KEY, catalogStore),
   async search(term: string, limit = 8): Promise<CachedCustomer[]> {
     const all = (await get<CachedCustomer[]>(CUSTOMERS_KEY, catalogStore)) ?? [];

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Global, HttpCode, Injectable, Logger, Module, Post, Put } from '@nestjs/common';
+import { Body, Controller, Get, Global, HttpCode, Injectable, Logger, Module, type OnApplicationBootstrap, Post, Put } from '@nestjs/common';
 import { Transform } from 'class-transformer';
 import { IsBoolean, IsEmail, IsInt, IsOptional, IsString, Length, Max, MaxLength, Min } from 'class-validator';
 import { createTransport } from 'nodemailer';
@@ -7,7 +7,7 @@ import { ClientIp, CurrentUser, RequirePermissions } from '../../common/auth/dec
 import { Permission } from '../../common/auth/permissions';
 import { badRequest } from '../../common/errors';
 import { PrismaService } from '../../common/prisma/prisma.service';
-import { decryptSecret, encryptSecret } from '../../common/security/crypto';
+import { decryptSecret, encryptSecret, needsReencryption } from '../../common/security/crypto';
 import { AuditService } from '../audit/audit.service';
 import { SettingsService } from '../settings/settings.service';
 
@@ -68,7 +68,7 @@ export interface MailMessage {
 }
 
 @Injectable()
-export class MailService {
+export class MailService implements OnApplicationBootstrap {
   private readonly logger = new Logger(MailService.name);
 
   constructor(private readonly settings: SettingsService) {}
@@ -80,7 +80,17 @@ export class MailService {
 
   private async load() {
     const stored = await this.settings.getValue(MAIL_KEY, DEFAULT_MAIL);
-    return { ...stored, password: decryptSecret(stored.passwordEncrypted) };
+    const password = decryptSecret(stored.passwordEncrypted);
+    // Formato antigo (chave desta instalação): regrava com a chave que sobrevive à restauração do backup.
+    if (password && needsReencryption(stored.passwordEncrypted)) {
+      await this.settings.setValue<StoredMailSettings>(MAIL_KEY, { ...stored, passwordEncrypted: encryptSecret(password) });
+    }
+    return { ...stored, password };
+  }
+
+  /** Ao iniciar: já migra a senha antiga, para o próximo backup sair no formato novo. */
+  async onApplicationBootstrap() {
+    await this.load().catch((error) => this.logger.warn(`Não foi possível conferir a senha do e-mail: ${error}`));
   }
 
   /** Configuração para a tela do administrador (sem a senha). */

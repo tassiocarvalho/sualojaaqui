@@ -24,6 +24,11 @@ const envSchema = z.object({
   PDV_ALLOWED_IPS: optionalText,
   /** Chave da cadeia de integridade da auditoria. Vazio = derivada do JWT_SECRET. */
   AUDIT_SECRET: z.string().min(32).optional().or(z.literal('').transform(() => undefined)),
+  /**
+   * Chave dos segredos guardados no banco (senha do e-mail). O app desktop deriva da chave de recuperação
+   * do backup: a restauração num computador novo continua lendo esses segredos. Vazio = derivada do JWT_SECRET.
+   */
+  DATA_SECRET: z.string().min(32).optional().or(z.literal('').transform(() => undefined)),
   /** Arquivo fora do banco com o último elo da auditoria (detecta registros apagados no fim). */
   AUDIT_ANCHOR_FILE: optionalText,
   /** HTTPS para a rede local: porta extra e certificado (PFX com senha, ou PEM). */

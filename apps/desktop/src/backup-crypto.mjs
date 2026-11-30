@@ -67,6 +67,12 @@ export const backupEncryptionKey = (recoveryKey) => derive(recoveryKey, 'backup-
 /** Segredo da cadeia da auditoria (texto, para a variável AUDIT_SECRET da API). */
 export const auditSecret = (recoveryKey) => derive(recoveryKey, 'audit-chain').toString('base64url');
 
+/**
+ * Chave dos segredos guardados no banco, como a senha do e-mail (variável DATA_SECRET da API).
+ * Vem da chave de recuperação: depois de restaurar o backup num computador novo, continuam legíveis.
+ */
+export const dataSecret = (recoveryKey) => derive(recoveryKey, 'data-encryption').toString('base64url');
+
 const keyId = (key) => createHash('sha256').update(key).update('key-id').digest().subarray(0, 4);
 
 export const isEncryptedBackup = (buffer) => buffer.length > HEADER_BYTES && buffer.subarray(0, 4).equals(MAGIC);

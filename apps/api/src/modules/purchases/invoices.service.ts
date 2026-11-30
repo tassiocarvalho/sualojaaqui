@@ -319,13 +319,7 @@ export class InvoicesService {
           }
         }
 
-        await tx.purchaseRequest.updateMany({
-          where: {
-            productId: { in: invoice.items.map((item) => item.productId!) },
-            status: { in: [PurchaseRequestStatus.PENDING, PurchaseRequestStatus.ORDERED] },
-          },
-          data: { status: PurchaseRequestStatus.RECEIVED, closedAt: now },
-        });
+        await this.closeFulfilledRequests(tx, [...new Set(invoice.items.map((item) => item.productId!))], now);
 
         if (installments.length) {
           const category = await tx.expenseCategory.upsert({
@@ -355,6 +349,29 @@ export class InvoicesService {
 
     await this.log(user, ip, 'invoice.finalize', id, { number: done.number, total: fromCents(done.totalCents), items: done.items });
     return this.findOne(id);
+  }
+
+  /**
+   * Fecha só as solicitações de compra já atendidas: tudo o que entrou por compra desde que a solicitação
+   * foi aberta (esta nota e as anteriores) cobre a quantidade pedida. Entrega parcial deixa a solicitação
+   * em aberto, na lista do que ainda falta chegar. Os produtos já estão travados por esta transação.
+   */
+  private async closeFulfilledRequests(tx: Prisma.TransactionClient, productIds: string[], now: Date) {
+    const open = await tx.purchaseRequest.findMany({
+      where: { productId: { in: productIds }, status: { in: [PurchaseRequestStatus.PENDING, PurchaseRequestStatus.ORDERED] } },
+      select: { id: true, productId: true, suggestedQuantity: true, createdAt: true },
+    });
+    const fulfilled: string[] = [];
+    for (const request of open) {
+      const received = await tx.stockMovement.aggregate({
+        where: { productId: request.productId, type: MovementType.IN_PURCHASE, occurredAt: { gte: request.createdAt } },
+        _sum: { quantity: true },
+      });
+      if (toNumber(received._sum.quantity ?? 0) >= toNumber(request.suggestedQuantity)) fulfilled.push(request.id);
+    }
+    if (fulfilled.length) {
+      await tx.purchaseRequest.updateMany({ where: { id: { in: fulfilled } }, data: { status: PurchaseRequestStatus.RECEIVED, closedAt: now } });
+    }
   }
 
   /**

@@ -21,6 +21,7 @@ import {
   BackupKeyError,
   BackupTamperedError,
   backupMatchesKey,
+  dataSecret,
   formatRecoveryKey,
   generateRecoveryKey,
   parseRecoveryKey,
@@ -301,6 +302,7 @@ async function startServices(config) {
     // Integração com PDV externo: desligada, a não ser que "pdvIntegration": true esteja no config.json.
     PDV_API_KEY: config.pdvIntegration === true ? config.pdvApiKey : '',
     AUDIT_SECRET: auditSecret(config.recoveryKey),
+    DATA_SECRET: dataSecret(config.recoveryKey),
     AUDIT_ANCHOR_FILE: auditAnchorPath,
     ...(config.adminPassword && { INITIAL_ADMIN_PASSWORD: config.adminPassword }),
     PORT: String(API_PORT),
@@ -721,7 +723,11 @@ async function setupBackupFolder(config) {
   saveConfig(config);
 }
 
-/** Faz o backup na pasta da nuvem; se ela não estiver disponível (Drive fechado), neste computador. */
+/**
+ * Faz o backup na pasta da nuvem; se ela não estiver disponível (Drive fechado), neste computador.
+ * Se a gravação na nuvem falhar (sem espaço, sem permissão, erro do Drive), grava neste computador
+ * também — e avisa a loja: um backup que falha calado só é descoberto no dia em que faz falta.
+ */
 function runBackup(config) {
   if (!backups) return Promise.resolve();
   backupRunning ??= (async () => {
@@ -729,11 +735,43 @@ function runBackup(config) {
     if (config.backupDir && !cloudDir) writeLog(`Pasta da nuvem indisponível (${config.backupDir}); backup local`);
     try {
       await backups.backup(cloudDir ?? localBackupDir, config.recoveryKey);
+      backupFailureShown = false; // voltou a funcionar: um próximo problema avisa de novo
     } catch (error) {
-      writeLog(`Falha no backup: ${error?.stack ?? error}`);
+      writeLog(`Falha no backup${cloudDir ? ' na nuvem' : ''}: ${error?.stack ?? error}`);
+      let savedLocally = false;
+      if (cloudDir) {
+        try {
+          await backups.backup(localBackupDir, config.recoveryKey);
+          savedLocally = true;
+        } catch (localError) {
+          writeLog(`Falha também no backup local: ${localError?.stack ?? localError}`);
+        }
+      }
+      warnBackupFailure(error, { cloud: Boolean(cloudDir), savedLocally });
     }
   })().finally(() => (backupRunning = null));
   return backupRunning;
+}
+
+let backupFailureShown = false;
+
+/** Avisa uma vez (até o backup voltar a funcionar), sem travar o caixa. */
+function warnBackupFailure(error, { cloud, savedLocally }) {
+  if (backupFailureShown || !mainWindow) return;
+  backupFailureShown = true;
+  const detail = cloud
+    ? savedLocally
+      ? `Não foi possível gravar na pasta da nuvem:\n${error?.message ?? error}\n\nO backup foi salvo neste computador (${localBackupDir}), ` +
+        'mas ele não protege contra a perda do computador. Confira se o Google Drive está aberto, conectado e com espaço.'
+      : `Não foi possível gravar o backup nem na nuvem nem neste computador:\n${error?.message ?? error}\n\nConfira o espaço em disco e o Google Drive.`
+    : `Não foi possível gravar o backup:\n${error?.message ?? error}\n\nConfira o espaço em disco.`;
+  void dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    title: 'V&L Estoque',
+    message: 'O backup automático falhou',
+    detail: `${detail}\n\nSe continuar, gere o arquivo para o suporte (Ctrl+Shift+L).`,
+    buttons: ['OK'],
+  });
 }
 
 // ─── Arquivo para o suporte ──────────────────────────────────────────────────

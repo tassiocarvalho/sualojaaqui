@@ -40,11 +40,13 @@ export class ProductsService {
           },
         ],
       }),
-      ...this.statusFilter(query.status),
+      ...(await this.statusFilter(query.status)),
     };
 
     const [products, total] = await this.prisma.$transaction([
-      this.prisma.product.findMany({ where, include: productInclude, orderBy: { name: 'asc' }, ...toSkipTake(query) }),
+      // Desempate pelo id: com nomes iguais, a ordem é sempre a mesma e a paginação não pula nem repete
+      // (a cópia offline do catálogo percorre todas as páginas).
+      this.prisma.product.findMany({ where, include: productInclude, orderBy: [{ name: 'asc' }, { id: 'asc' }], ...toSkipTake(query) }),
       this.prisma.product.count({ where }),
     ]);
     return { items: products.map(toProductView), total, page: query.page, pageSize: query.pageSize };
@@ -188,22 +190,40 @@ export class ProductsService {
     await this.log(actor, 'product.trash', id, { sku: product.sku, name: product.name });
   }
 
-  private statusFilter(status?: StockStatusFilter): Prisma.ProductWhereInput {
+  /**
+   * Filtro por situação do estoque. Produto simples: pelo saldo gravado. Kit: pela mesma conta da ficha
+   * (quantos dá para montar com os itens) — sem estoque quando falta algum item ou um item está na
+   * lixeira; senão, OK (kit não tem ponto de pedido próprio).
+   */
+  private async statusFilter(status?: StockStatusFilter): Promise<Prisma.ProductWhereInput> {
     const { fields } = this.prisma.product;
+    const simple = (where: Prisma.ProductWhereInput): Prisma.ProductWhereInput => ({ isKit: false, ...where });
     switch (status) {
       case 'OUT_OF_STOCK':
-        return { currentStock: { lte: 0 }, isKit: false };
+        return { OR: [simple({ currentStock: { lte: 0 } }), { isKit: true, id: { in: await this.unavailableKitIds() } }] };
       case 'CRITICAL':
-        return { AND: [{ currentStock: { gt: 0 } }, { currentStock: { lte: fields.safetyStock } }] };
+        return simple({ AND: [{ currentStock: { gt: 0 } }, { currentStock: { lte: fields.safetyStock } }] });
       case 'REORDER':
-        return { AND: [{ currentStock: { gt: fields.safetyStock } }, { currentStock: { lte: fields.reorderPoint } }] };
+        return simple({ AND: [{ currentStock: { gt: fields.safetyStock } }, { currentStock: { lte: fields.reorderPoint } }] });
       case 'OK':
-        return { currentStock: { gt: fields.reorderPoint } };
+        return { OR: [simple({ currentStock: { gt: fields.reorderPoint } }), { isKit: true, id: { notIn: await this.unavailableKitIds() } }] };
       case 'ATTENTION':
-        return { currentStock: { lte: fields.reorderPoint }, isKit: false };
+        return { OR: [simple({ currentStock: { lte: fields.reorderPoint } }), { isKit: true, id: { in: await this.unavailableKitIds() } }] };
       default:
         return {};
     }
+  }
+
+  /** Kits que não dá para montar nenhum: algum item com saldo menor que o do kit, na lixeira, ou kit sem itens. */
+  private async unavailableKitIds() {
+    const rows = await this.prisma.$queryRaw<{ id: string }[]>`
+      SELECT DISTINCT k."kitId" AS id
+      FROM kit_components k JOIN products c ON c.id = k."componentId"
+      WHERE c."deletedAt" IS NOT NULL OR c."currentStock" < k.quantity
+      UNION
+      SELECT p.id FROM products p
+      WHERE p."isKit" AND NOT EXISTS (SELECT 1 FROM kit_components k WHERE k."kitId" = p.id)`;
+    return rows.map((r) => r.id);
   }
 
   /** Reposição desligada: consumo e prazo zerados (EM, ES e PP também ficam zero). */

@@ -1,5 +1,6 @@
 import { AlertTriangle, RefreshCw, Trash2 } from 'lucide-react';
 import { useState } from 'react';
+import { toast } from 'sonner';
 import { Button, IconButton } from '@/components/ui/Button';
 import { ConfirmDialog, Modal } from '@/components/ui/Modal';
 import { formatDateTime, formatMoney, formatQuantity } from '@/lib/format';
@@ -18,7 +19,8 @@ export function PendingQueueModal({ open, onClose }: { open: boolean; onClose: (
 
   const confirmDiscard = async () => {
     if (!discarding) return;
-    await (discarding.kind === 'sale' ? discardSale(discarding.id) : discard(discarding.id));
+    const done = await (discarding.kind === 'sale' ? discardSale(discarding.id) : discard(discarding.id));
+    if (!done) toast.warning('O envio está em andamento. Espere terminar e confira a lista de novo antes de descartar.');
     setDiscarding(null);
   };
 
@@ -65,6 +67,7 @@ export function PendingQueueModal({ open, onClose }: { open: boolean; onClose: (
                 </div>
                 <IconButton
                   label="Descartar venda"
+                  disabled={syncing}
                   onClick={() => setDiscarding({ kind: 'sale', id: sale.id, label: `a venda de ${formatMoney(sale.total)}` })}
                 >
                   <Trash2 className="size-4" />
@@ -82,6 +85,7 @@ export function PendingQueueModal({ open, onClose }: { open: boolean; onClose: (
                 </div>
                 <IconButton
                   label="Descartar movimentação"
+                  disabled={syncing}
                   onClick={() => setDiscarding({ kind: 'movement', id: item.id, label: `a movimentação de ${item.productName}` })}
                 >
                   <Trash2 className="size-4" />

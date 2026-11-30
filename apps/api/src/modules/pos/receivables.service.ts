@@ -392,14 +392,31 @@ export class ReceivablesService {
     };
   }
 
-  /** Extrato do cliente: parcelas e recebimentos. */
+  /**
+   * Extrato do cliente. Todas as parcelas em aberto (são elas que formam o saldo devedor, por mais
+   * antigas que sejam) e o histórico recente: as 100 últimas parcelas já pagas ou canceladas e os 50
+   * últimos recebimentos. Os totais dizem quanto do histórico ficou de fora.
+   */
   async statement(customerId: string) {
-    const [receivables, receipts, info] = await Promise.all([
-      this.prisma.receivable.findMany({ where: { customerId }, include: receivableInclude, orderBy: [{ dueDate: 'desc' }, { installment: 'desc' }], take: 100 }),
+    const order = [{ dueDate: 'desc' as const }, { installment: 'desc' as const }];
+    const closedWhere = { customerId, status: { not: ReceivableStatus.OPEN } };
+    const [open, closed, closedTotal, receipts, receiptsTotal, info] = await Promise.all([
+      this.prisma.receivable.findMany({ where: { customerId, status: ReceivableStatus.OPEN }, include: receivableInclude, orderBy: order }),
+      this.prisma.receivable.findMany({ where: closedWhere, include: receivableInclude, orderBy: order, take: 100 }),
+      this.prisma.receivable.count({ where: closedWhere }),
       this.prisma.customerReceipt.findMany({ where: { customerId }, include: receiptInclude, orderBy: { occurredAt: 'desc' }, take: 50 }),
+      this.prisma.customerReceipt.count({ where: { customerId } }),
       this.creditInfo(customerId),
     ]);
-    return { credit: { ...info, installments: undefined }, receivables: receivables.map(toReceivableView), receipts: receipts.map((r) => toReceiptView(r)) };
+    const receivables = [...open, ...closed].sort((a, b) => b.dueDate.getTime() - a.dueDate.getTime() || b.installment - a.installment);
+    return {
+      credit: { ...info, installments: undefined },
+      receivables: receivables.map(toReceivableView),
+      receipts: receipts.map((r) => toReceiptView(r)),
+      // Histórico além do que veio (as parcelas em aberto vêm sempre todas).
+      hiddenClosedReceivables: Math.max(closedTotal - closed.length, 0),
+      hiddenReceipts: Math.max(receiptsTotal - receipts.length, 0),
+    };
   }
 
   /** Cancela o saldo em aberto de uma parcela (acordo, perdão de dívida). */

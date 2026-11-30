@@ -92,6 +92,14 @@ export function CustomerCreditPanel({ customerId, limit }: { customerId: string;
             ))}
           </ul>
         ))}
+      {tab === 'fiado' && data.hiddenClosedReceivables > 0 && (
+        <p className="text-xs text-slate-500">
+          Todas as parcelas em aberto estão na lista. Do histórico, aparecem as 100 mais recentes ({data.hiddenClosedReceivables} parcela(s) pagas ou canceladas mais antigas não aparecem).
+        </p>
+      )}
+      {tab === 'recebimentos' && data.hiddenReceipts > 0 && (
+        <p className="text-xs text-slate-500">Aparecem os 50 recebimentos mais recentes ({data.hiddenReceipts} mais antigo(s) não aparecem).</p>
+      )}
       {tab === 'recebimentos' &&
         (data.receipts.length === 0 ? (
           <p className="text-sm text-slate-500">Nenhum recebimento.</p>
