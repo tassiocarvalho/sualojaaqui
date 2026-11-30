@@ -1098,7 +1098,7 @@ O app abre em **janela própria** (sem barra de endereço) e já traz tudo embut
 | Segredos gerados na instalação | `%LOCALAPPDATA%\VLEstoque\config.json`, protegidos pelo DPAPI do Windows (a senha provisória é apagada após o primeiro acesso). `"pdvIntegration": true` nesse arquivo liga a integração com PDV externo |
 | Certificado para instalar no celular | `%LOCALAPPDATA%\VLEstoque\tls\instalar-no-celular.cer` |
 | Âncora da auditoria | `%LOCALAPPDATA%\VLEstoque\audit-anchor.json` |
-| Logs | `%LOCALAPPDATA%\VLEstoque\logs` |
+| Logs | `%LOCALAPPDATA%\VLEstoque\logs` (`app.log` e `postgres.log`; acima de 5 MB viram `app.1.log`…`app.3.log` ao abrir o sistema) |
 | Backups automáticos (criptografados, `.vlbak`) | `Meu Drive\VL Estoque - Backups` no Google Drive (ou `%LOCALAPPDATA%\VLEstoque\backups` sem o Drive) |
 | Portas usadas | `3030` (sistema, só no próprio computador), `3031` (HTTPS para a rede local) e `5434` (banco, só no próprio computador) |
 
@@ -1114,9 +1114,17 @@ O app abre em **janela própria** (sem barra de endereço) e já traz tudo embut
 | “Não foi possível ler a configuração protegida” | O `config.json` veio de outro computador/usuário ou a senha do Windows foi redefinida pelo administrador. Renomeie a pasta `%LOCALAPPDATA%\VLEstoque`, abra o sistema e restaure o backup com a chave de recuperação |
 | Perdi a chave de recuperação | Com o sistema aberto neste computador, **Ctrl+Shift+K** mostra a chave. Sem o computador e sem a chave, o backup não pode ser aberto |
 | Integração com PDV externo parou | Ela fica desligada por padrão. Adicione `"pdvIntegration": true` ao `config.json` e abra o sistema: a chave aparece uma vez |
+| Erro com código (ex.: `ERR-7K2Q9F`) | Anote o código e gere o **arquivo para o suporte**: a linha do log com o mesmo código mostra a tela e o momento do erro |
+
+#### Suporte técnico
+
+- **Versão instalada:** Configurações › **Sobre o sistema**. As novidades de cada versão estão no [`CHANGELOG.md`](CHANGELOG.md).
+- **Arquivo para o suporte:** em Configurações › Sobre o sistema, botão **Gerar arquivo para o suporte** (ou **Ctrl+Shift+L**, que funciona mesmo se a tela não carregar). O sistema salva `suporte-vl-estoque-AAAA-MM-DD-HH-MM.zip` na Área de Trabalho com o final dos logs e um resumo do computador (versão, Windows, memória, disco, situação da API e dos últimos backups). Senhas, chaves, tokens, e-mails e CPF/CNPJ são retirados antes de gravar. Nada é enviado sozinho: a loja escolhe para quem mandar.
+- **Erro inesperado:** a mensagem traz um código `ERR-XXXXXX`, e o log registra o mesmo código com o método, a rota e o usuário (sem o conteúdo da requisição).
+- **Mudar a versão** (desenvolvimento): `npm run version:set -- 1.5.0` atualiza todos os `package.json`; descreva a versão no `CHANGELOG.md`. O `npm run lint` (e o CI) recusa versões desencontradas.
 
 
-> ℹ️ O instalador publicado (1.3.1) é a versão só de estoque. Para o aplicativo com a frente de caixa, gere um instalador novo desta branch com `npm run dist`.
+> ℹ️ O instalador publicado (1.3.1) é a versão só de estoque. Para o aplicativo com a frente de caixa (1.4.0), gere um instalador novo com `npm run dist`.
 
 Para atualizar o manual, edite [`docs/manual/manual.html`](docs/manual/manual.html) e rode `npm run manual`.
 
@@ -1234,7 +1242,9 @@ No fim do `setup` aparece a **senha provisória do `admin`**. Anote, porque ela 
 
 **Como a API evita condição de corrida:** toda operação que mexe em dinheiro ou estoque roda numa transação que trava as linhas envolvidas sempre na mesma ordem (caixa ou nota de entrada → venda → cliente → vale/parcelas → produtos por id) e refaz as conferências já com a trava. Mudanças de situação simples (pagar conta, mudar solicitação de pedido) só gravam se a situação ainda for a conferida. A regra está documentada em [`common/prisma/locks.ts`](apps/api/src/common/prisma/locks.ts). Transações têm limite de tempo explícito e repetem sozinhas se o banco desfizer uma delas por conflito. No navegador, toda requisição tem limite de tempo: a venda que não responde em 15 s vai para a fila offline (sem risco de duplicar, porque o id da venda é o mesmo).
 
-**Testes no navegador** (`apps/web/e2e`, Playwright): o sistema compilado no Chromium, só pelo teclado como no caixa: login, abrir o caixa, bipar com multiplicador, pagar com troco, **vender sem internet e ver a venda subir sozinha quando a conexão volta**, e fechar o caixa com a conta da gaveta.
+**Testes no navegador** (`apps/web/e2e`, Playwright): o sistema compilado no Chromium, só pelo teclado como no caixa: login, abrir o caixa, bipar com multiplicador, pagar com troco, **vender sem internet e ver a venda subir sozinha quando a conexão volta**, e fechar o caixa com a conta da gaveta. Em Configurações › Sobre o sistema: a versão, o aviso de telas desatualizadas com o botão de recarregar e o arquivo para o suporte (só no app desktop).
+
+**Testes do app desktop** (`apps/desktop/test`, `node --test`): logs sem senhas, chaves, tokens, e-mails e CPF/CNPJ no arquivo para o suporte; rotação dos logs; e o `.zip` lido de volta com o CRC de cada arquivo conferido.
 
 ```bash
 npm test                  # unidade

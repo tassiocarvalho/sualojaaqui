@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { Logger } from '@nestjs/common';
 import { readFileSync } from 'node:fs';
 import { createServer, type ServerOptions } from 'node:https';
+import { APP_VERSION } from './common/app-version';
 import { env } from './config/env';
 import { createApp } from './app.setup';
 
@@ -10,7 +11,7 @@ async function bootstrap() {
   app.enableShutdownHooks();
 
   await app.listen(env.PORT, env.HOST);
-  Logger.log(`API rodando em http://localhost:${env.PORT}/api`, 'Bootstrap');
+  Logger.log(`V&L Estoque ${APP_VERSION}: API rodando em http://localhost:${env.PORT}/api`, 'Bootstrap');
 
   if (env.TLS_PORT) {
     // HTTPS para os aparelhos da rede local (celular do estoque): a sessão não trafega aberta no Wi-Fi.

@@ -6,7 +6,7 @@ import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { AuthGuard, PermissionsGuard, PinGuard } from './common/auth/guards';
-import { PrismaExceptionFilter } from './common/filters/prisma-exception.filter';
+import { AppExceptionFilter } from './common/filters/exception.filter';
 import { PrismaModule } from './common/prisma/prisma.module';
 import { AuditModule } from './modules/audit/audit.module';
 import { AuthModule } from './modules/auth/auth.module';
@@ -26,6 +26,7 @@ import { MailModule } from './modules/mail/mail.module';
 import { SettingsModule } from './modules/settings/settings.module';
 import { SetupModule } from './modules/setup/setup.module';
 import { StockModule } from './modules/stock/stock.module';
+import { SystemModule } from './modules/system/system.module';
 import { UsersModule } from './modules/users/users.module';
 
 /** Em produção a própria API entrega o front-end (mesma origem = cookies mais seguros, sem CORS). */
@@ -59,6 +60,7 @@ const staticFiles = existsSync(webDist)
     PrintingModule,
     IntegrationModule,
     SetupModule,
+    SystemModule,
   ],
   providers: [
     // A ordem importa: limite de requisições → sessão → permissões → PIN.
@@ -66,7 +68,7 @@ const staticFiles = existsSync(webDist)
     { provide: APP_GUARD, useClass: AuthGuard },
     { provide: APP_GUARD, useClass: PermissionsGuard },
     { provide: APP_GUARD, useClass: PinGuard },
-    { provide: APP_FILTER, useClass: PrismaExceptionFilter },
+    { provide: APP_FILTER, useClass: AppExceptionFilter },
   ],
 })
 export class AppModule {}

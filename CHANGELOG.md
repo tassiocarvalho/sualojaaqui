@@ -1,0 +1,40 @@
+# Novidades do V&L Estoque
+
+Cada versão do sistema, da mais nova para a mais antiga. A versão instalada aparece em **Configurações › Sobre o sistema**.
+
+## 1.4.0 — em preparação
+
+### Novidades
+- **Clientes e CPF na venda**, com formas de pagamento configuráveis.
+- **Compras e contas a pagar:** fornecedores, nota de entrada pelo XML da NF-e, custo médio e importação de produtos por planilha.
+- **Pós-venda no caixa:** troca e devolução, vale-troca, fiado e recebimento do fiado.
+- **Etiqueta de balança** (peso ou preço na etiqueta) e **kits / combos**.
+- **Financeiro:** fluxo de caixa e resultado do mês.
+- **Visual novo:** menu lateral claro e recolhível, barra superior, busca rápida (Ctrl+K) e frente de caixa repaginada.
+- **Venda sem internet:** a fila offline mostra o motivo de cada venda pendente e permite reenviar ou descartar.
+- **Arquivo para o suporte:** em Configurações › Sobre o sistema (ou Ctrl+Shift+L), o sistema junta as informações de que o suporte precisa num arquivo, sem senhas.
+- Todo erro inesperado mostra um **código** (ex.: `ERR-7K2Q9F`) para informar ao suporte.
+
+### Segurança
+- **Backup criptografado** no Google Drive, aberto só com a **chave de recuperação** (Ctrl+Shift+K mostra a chave).
+- Senhas e chaves do sistema guardadas com a proteção do Windows.
+- **Auditoria à prova de adulteração:** o sistema avisa se algum registro for alterado ou apagado por fora.
+- Acesso pelo celular com **HTTPS** na rede da loja.
+
+### Correções importantes
+- **Restauração do backup num computador novo:** depois de restaurar, abrir o caixa ou vender dava "Registro duplicado". Corrigido, e a restauração ficou mais rápida.
+- **Dois caixas ao mesmo tempo:** a mesma venda não pode mais ser devolvida duas vezes, cancelada e devolvida juntas, nem ficar fora do fechamento do caixa. O limite do fiado não estoura mais com compras simultâneas.
+- **Nota de entrada:** salvar a nota enquanto ela era lançada podia dar entrada com os itens antigos.
+- **Solicitações de pedido** duplicadas para o mesmo produto, **configurações** que se perdiam ao salvar ao mesmo tempo e **produto virando kit** com estoque próprio.
+- **Integração com PDV externo:** uma venda com um item errado não baixa mais os outros itens.
+- Venda com muitos itens até 10 vezes mais rápida, e o caixa não fica esperando sem limite quando a rede cai: em 15 segundos a venda vai para a fila offline.
+- Atualização de componentes com falhas de segurança conhecidas.
+
+## 1.3.1 — 16/10/2026
+- Manual de uso detalhado.
+
+## 1.3.0 — 16/10/2026
+- LGPD (termo de uso e dados pessoais) e recuperação de senha por e-mail.
+
+## 1.2.0 — 16/10/2026
+- Primeiro acesso guiado e manual de uso.

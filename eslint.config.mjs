@@ -63,4 +63,10 @@ export default tseslint.config(
     files: ['apps/desktop/src/**/*.mjs'],
     languageOptions: { globals: { ...globals.node, ...globals.browser } },
   },
+  {
+    // Preload do Electron: CommonJS (exigência do modo sandbox).
+    files: ['apps/desktop/src/**/*.cjs'],
+    languageOptions: { sourceType: 'commonjs', globals: globals.node },
+    rules: { '@typescript-eslint/no-require-imports': 'off' },
+  },
 );

@@ -6,13 +6,14 @@
  * Faz backup no Google Drive ao abrir, a cada 4 horas e ao fechar; numa instalação nova,
  * oferece restaurar o backup mais recente. Ao fechar a janela, desliga tudo de forma limpa.
  */
-import { app, BrowserWindow, clipboard, dialog, Menu, session, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, session, shell } from 'electron';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { statfs } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { hostname, networkInterfaces } from 'node:os';
-import { dirname, join } from 'node:path';
+import { arch, cpus, freemem, hostname, networkInterfaces, release as osRelease, totalmem, version as osVersion } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BACKUP_FOLDER_NAME, createBackupService, findGoogleDrive, listBackups } from './backup.mjs';
 import {
@@ -26,6 +27,7 @@ import {
 } from './backup-crypto.mjs';
 import { createDatabase } from './database.mjs';
 import { dpapiAvailable, protect, unprotect } from './dpapi.mjs';
+import { buildSupportPackage, rotateLog } from './support.mjs';
 import { caDer, caFingerprint, createLocalCa, createServerCert, safeHostName, serverCertCovers } from './tls-cert.mjs';
 
 const require = createRequire(import.meta.url);
@@ -52,8 +54,19 @@ const tlsDir = join(dataRoot, 'tls');
 const auditAnchorPath = join(dataRoot, 'audit-anchor.json');
 const BACKUP_INTERVAL_MS = 4 * 60 * 60 * 1000;
 mkdirSync(logsDir, { recursive: true });
+// Gira antes de abrir: o log não cresce para sempre no computador da loja.
+for (const name of ['app.log', 'postgres.log']) {
+  try {
+    rotateLog(join(logsDir, name));
+  } catch {
+    /* arquivo em uso por outro processo: gira na próxima abertura */
+  }
+}
 const log = createWriteStream(join(logsDir, 'app.log'), { flags: 'a' });
 const writeLog = (message) => log.write(`[${new Date().toISOString()}] ${message}\n`);
+writeLog(
+  `Iniciando V&L Estoque ${app.getVersion()} (Electron ${process.versions.electron}, Windows ${osVersion()} ${osRelease()}, ${arch()})`,
+);
 
 let splash = null;
 let mainWindow = null;
@@ -282,6 +295,7 @@ async function startServices(config) {
   setStatus('Iniciando o sistema...');
   apiProcess = runNode(API_ENTRY, [], {
     NODE_ENV: 'production',
+    APP_VERSION: app.getVersion(),
     DATABASE_URL: databaseUrl,
     JWT_SECRET: config.jwtSecret,
     // Integração com PDV externo: desligada, a não ser que "pdvIntegration": true esteja no config.json.
@@ -329,7 +343,8 @@ function createMainWindow() {
     backgroundColor: '#f6f7f9',
     icon: join(here, 'icon.png'),
     autoHideMenuBar: true,
-    webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
+    // O preload só expõe o "arquivo para o suporte" (ver preload.cjs); a página não tem acesso ao Node.
+    webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, preload: join(here, 'preload.cjs') },
   });
 
   // O manual (PDF) abre no leitor de PDF do Windows; links externos, no navegador.
@@ -721,6 +736,95 @@ function runBackup(config) {
   return backupRunning;
 }
 
+// ─── Arquivo para o suporte ──────────────────────────────────────────────────
+
+const toGB = (bytes) => Math.round((bytes / 1024 ** 3) * 10) / 10;
+
+/** Resumo do computador e do sistema (sem segredos: o support.mjs ainda passa tudo pelo redact). */
+async function supportInfo(config) {
+  const disk = await statfs(dataRoot).catch(() => null);
+  const recent = [...listBackups(cloudBackupDir(config)), ...listBackups(localBackupDir)]
+    .sort((a, b) => b.modifiedAt - a.modifiedAt)
+    .slice(0, 10)
+    .map((b) => ({
+      arquivo: b.name,
+      pasta: dirname(b.path),
+      data: b.modifiedAt.toISOString(),
+      protegido: b.encrypted,
+      tamanhoKB: Math.round(statSync(b.path).size / 1024),
+    }));
+  let api = 'sem resposta';
+  try {
+    api = `HTTP ${(await fetch(`${APP_URL}/api/settings`, { signal: AbortSignal.timeout(3000) })).status}`;
+  } catch {
+    /* fica "sem resposta" */
+  }
+  const cpu = cpus();
+  return {
+    versao: app.getVersion(),
+    componentes: { electron: process.versions.electron, node: process.versions.node, chrome: process.versions.chrome },
+    windows: `${osVersion()} ${osRelease()} (${arch()})`,
+    processador: `${cpu.length} × ${cpu[0]?.model ?? '?'}`,
+    memoriaGB: { total: toGB(totalmem()), livre: toGB(freemem()) },
+    discoGB: disk ? { total: toGB(disk.blocks * disk.bsize), livre: toGB(disk.bavail * disk.bsize) } : null,
+    pastaDeDados: dataRoot,
+    abertoHaMinutos: Math.round(process.uptime() / 60),
+    api,
+    apiEncerrada: apiProcess?.exitCode != null ? `código ${apiProcess.exitCode}` : false,
+    httpsNaRede: Boolean(lanTls),
+    integracaoPdv: config?.pdvIntegration === true,
+    backup: {
+      pastaNuvem: config?.backupDir ?? null,
+      nuvemDisponivel: Boolean(config?.backupDir && existsSync(dirname(config.backupDir))),
+      chaveGuardada: Boolean(config?.recoveryKeyConfirmed),
+      ultimos: recent,
+    },
+  };
+}
+
+/** Grava o .zip na Área de Trabalho (a loja decide para quem mandar) e devolve o caminho. */
+async function createSupportFile(config) {
+  const now = new Date();
+  const stamp = now.toLocaleString('sv-SE').slice(0, 16).replace(/[: ]/g, '-'); // AAAA-MM-DD-HH-MM
+  const target = join(app.getPath('desktop'), `suporte-vl-estoque-${stamp}.zip`);
+  writeLog('Gerando arquivo para o suporte');
+  writeFileSync(target, buildSupportPackage({ logsDir, info: await supportInfo(config), now }));
+  writeLog(`Arquivo para o suporte salvo em ${target}`);
+  return target;
+}
+
+/** Ctrl+Shift+L: mesmo arquivo do botão em Configurações, para quando a tela nem abre direito. */
+async function supportFileFromShortcut(config) {
+  try {
+    const target = await createSupportFile(config);
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: 'info',
+      title: 'V&L Estoque',
+      message: 'Arquivo para o suporte criado',
+      detail: `Salvo na Área de Trabalho:\n${target}\n\nEnvie este arquivo para o suporte. Ele não contém senhas.`,
+      buttons: ['Mostrar o arquivo', 'OK'],
+      defaultId: 0,
+      cancelId: 1,
+    });
+    if (response === 0) shell.showItemInFolder(target);
+  } catch (error) {
+    writeLog(`Falha ao gerar o arquivo para o suporte: ${error?.stack ?? error}`);
+    dialog.showErrorBox('Não foi possível gerar o arquivo para o suporte', `${error?.message ?? error}`);
+  }
+}
+
+/** O botão da tela (via preload.cjs). Só a janela do próprio sistema pode pedir. */
+function registerSupportHandler(config) {
+  ipcMain.handle('support:create', async (event) => {
+    if (event.sender !== mainWindow?.webContents || !event.senderFrame?.url.startsWith(APP_URL)) {
+      throw new Error('Origem não permitida');
+    }
+    const target = await createSupportFile(config);
+    shell.showItemInFolder(target);
+    return { fileName: basename(target) };
+  });
+}
+
 async function boot() {
   Menu.setApplicationMenu(null);
   createSplash();
@@ -728,6 +832,7 @@ async function boot() {
     const config = loadConfig();
     await startServices(config);
     shutdownBackup = () => runBackup(config);
+    registerSupportHandler(config);
     await autoLoginFirstAccess(config).catch((error) => writeLog(`Login automático: ${error}`));
     await createMainWindow();
     if (restoredFrom) {
@@ -740,9 +845,14 @@ async function boot() {
       });
     }
     mainWindow.webContents.on('before-input-event', (event, input) => {
-      if (input.type === 'keyDown' && input.control && input.shift && input.key.toLowerCase() === 'k') {
+      if (input.type !== 'keyDown' || !input.control || !input.shift) return;
+      const key = input.key.toLowerCase();
+      if (key === 'k') {
         event.preventDefault();
         void showRecoveryKey(config, { force: true });
+      } else if (key === 'l') {
+        event.preventDefault();
+        void supportFileFromShortcut(config);
       }
     });
     await showRecoveryKey(config);

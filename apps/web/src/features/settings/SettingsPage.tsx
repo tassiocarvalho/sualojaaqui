@@ -14,6 +14,7 @@ import { PaymentMethodsCard } from '../payment-methods/PaymentMethodsCard';
 import type { PrintDocument } from '../printing/document';
 import { printHtml, renderHtml } from '../printing/render-html';
 import { SETTINGS_QUERY_KEY, useSystemSettings } from '../printing/usePrinter';
+import { AboutSystemCard } from './AboutSystemCard';
 import { CompanySettingsCard } from './CompanySettingsCard';
 import { MailSettingsCard } from './MailSettingsCard';
 
@@ -420,6 +421,7 @@ export function SettingsPage() {
       <div className="mt-6 grid gap-6 lg:grid-cols-2">
         <MailSettingsCard />
         <CompanySettingsCard />
+        <AboutSystemCard />
       </div>
     </>
   );

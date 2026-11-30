@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ADMIN_INITIAL_PASSWORD, ADMIN_PASSWORD, ApiClient, adminClient, createUser, startApp, TestContext } from './helpers';
 
@@ -63,6 +64,14 @@ describe('proteções da API', () => {
     const anonymous = new ApiClient(ctx.baseUrl);
     expect((await anonymous.get('/products')).status).toBe(401);
     expect((await anonymous.get('/audit')).status).toBe(401);
+    expect((await anonymous.get('/system/info')).status).toBe(401);
+  });
+
+  it('informa a versão do sistema a quem está logado (a mesma do package.json)', async () => {
+    const { version } = JSON.parse(readFileSync(new URL('../../../../package.json', import.meta.url), 'utf8')) as { version: string };
+    const info = await admin.get('/system/info');
+    expect(info.status).toBe(200);
+    expect(info.body.version).toBe(version);
   });
 
   it('operador de caixa não vê auditoria nem usuários', async () => {
