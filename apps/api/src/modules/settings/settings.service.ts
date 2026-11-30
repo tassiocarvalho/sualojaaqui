@@ -25,15 +25,19 @@ function merge(base: SystemSettings, patch: Partial<SystemSettings>): SystemSett
 @Injectable()
 export class SettingsService {
   private cache?: SystemSettings;
+  /** Muda a cada alteração: uma leitura que começou antes dela não guarda o valor velho no cache. */
+  private version = 0;
 
   constructor(private readonly prisma: PrismaService) {}
 
   async get(): Promise<SystemSettings> {
     if (this.cache) return this.cache;
 
+    const version = this.version;
     const row = await this.prisma.setting.findUnique({ where: { key: SETTINGS_KEY } });
-    this.cache = merge(DEFAULT_SETTINGS, (row?.value ?? {}) as Partial<SystemSettings>);
-    return this.cache;
+    const value = merge(DEFAULT_SETTINGS, (row?.value ?? {}) as Partial<SystemSettings>);
+    if (version === this.version) this.cache = value;
+    return value;
   }
 
   /** Dados públicos da marca: a tela de login já aparece com o nome e o logotipo do cliente. */
@@ -54,16 +58,22 @@ export class SettingsService {
     return value;
   }
 
+  /**
+   * Uma alteração de cada vez, mesclada sobre o valor gravado (não sobre o cache): dois administradores
+   * salvando partes diferentes ao mesmo tempo não apagam a mudança um do outro.
+   */
   async update(patch: UpdateSettingsDto): Promise<SystemSettings> {
-    const next = merge(await this.get(), patch as Partial<SystemSettings>);
-    const value = next as unknown as Prisma.InputJsonValue;
-
-    await this.prisma.setting.upsert({
-      where: { key: SETTINGS_KEY },
-      create: { key: SETTINGS_KEY, value },
-      update: { value },
+    const next = await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`settings:${SETTINGS_KEY}`}))`;
+      const row = await tx.setting.findUnique({ where: { key: SETTINGS_KEY } });
+      const current = merge(DEFAULT_SETTINGS, (row?.value ?? {}) as Partial<SystemSettings>);
+      const merged = merge(current, patch as Partial<SystemSettings>);
+      const value = merged as unknown as Prisma.InputJsonValue;
+      await tx.setting.upsert({ where: { key: SETTINGS_KEY }, create: { key: SETTINGS_KEY, value }, update: { value } });
+      return merged;
     });
-    this.cache = next;
+    this.version++;
+    this.cache = undefined; // a próxima leitura busca o valor final no banco
     return next;
   }
 }

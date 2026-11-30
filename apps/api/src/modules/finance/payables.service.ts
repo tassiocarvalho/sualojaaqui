@@ -193,10 +193,12 @@ export class PayablesService {
     const current = await this.findRow(id);
     if (current.status !== PayableStatus.OPEN) throw badRequest('Só contas em aberto podem ser alteradas');
     await this.assertRefs(dto.categoryId, dto.supplierId);
-    await this.prisma.payable.update({
-      where: { id },
+    // Só grava se ainda estiver em aberto: a conta pode ter sido paga ou cancelada depois da conferência acima.
+    const { count } = await this.prisma.payable.updateMany({
+      where: { id, status: PayableStatus.OPEN },
       data: { ...dto, ...(dto.dueDate && { dueDate: dateOnly(dto.dueDate) }) },
     });
+    if (!count) await this.failNotOpen(id);
     await this.log(user, ip, 'payable.update', id, toJson(dto));
     return this.findOne(id);
   }

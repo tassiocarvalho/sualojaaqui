@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { ApiClient, adminClient, createUser, newId, seedProduct, startApp, TestContext } from './helpers';
+import { ADMIN_PIN, ApiClient, adminClient, createUser, newId, seedProduct, startApp, TestContext } from './helpers';
 
 /**
  * Operações disputando o mesmo dado ao mesmo tempo (dois caixas, sincronização offline chegando
@@ -249,6 +249,84 @@ describe('concorrência', () => {
       expect(await ctx.prisma.sale.count({ where: { sessionId } })).toBe(3);
     } finally {
       await admin.patch('/settings', { pos: { blockSaleWithoutStock: false } });
+    }
+  });
+
+  it('salvar o rascunho da nota enquanto ela é lançada: o estoque bate com os itens gravados', async () => {
+    for (let round = 0; round < 6; round++) {
+      const product = await seedProduct(ctx.prisma, { name: `Arroz ${round}`, sku: `ARZ${round}`, salePrice: 10, stock: 0 });
+      const items = (quantity: number) => ({ items: [{ productId: product.id, quantity, unitCost: 4, description: 'Arroz 5 kg' }] });
+      const draft = await admin.post('/purchase-invoices', items(5));
+      expect(draft.status, JSON.stringify(draft.body)).toBe(201);
+
+      const [finalized, saved] = await Promise.all([
+        admin.post(`/purchase-invoices/${draft.body.id}/finalize`),
+        admin.request('PUT', `/purchase-invoices/${draft.body.id}`, items(9)),
+      ]);
+      expect(finalized.status, JSON.stringify(finalized.body)).toBe(200);
+      // Ou o rascunho foi salvo antes (e a nota entra com 9), ou é recusado por já estar lançada.
+      expect([200, 400]).toContain(saved.status);
+
+      const invoice = await ctx.prisma.purchaseInvoice.findUniqueOrThrow({ where: { id: draft.body.id }, include: { items: true } });
+      expect(invoice.status).toBe('FINALIZED');
+      const recorded = invoice.items.reduce((sum, item) => sum + Number(item.quantity), 0);
+      expect(await stockOf(product.id)).toBe(recorded);
+      expect(recorded).toBe(saved.status === 200 ? 9 : 5);
+    }
+  });
+
+  it('solicitação de pedido: não abre duas para o mesmo produto nem aceita duas mudanças de situação', async () => {
+    const product = await seedProduct(ctx.prisma, { name: 'Feijão 1 kg', sku: 'FEI1', salePrice: 8, stock: 50 });
+    const created = await Promise.all(Array.from({ length: 6 }, () => admin.post('/purchase-requests', { productId: product.id, quantity: 10 })));
+    expect(created.filter((r) => r.status === 201)).toHaveLength(1);
+    expect(created.filter((r) => r.status !== 201).every((r) => r.status === 409)).toBe(true);
+    expect(await ctx.prisma.purchaseRequest.count({ where: { productId: product.id } })).toBe(1);
+
+    for (let round = 0; round < 5; round++) {
+      await ctx.prisma.purchaseRequest.deleteMany({ where: { productId: product.id } });
+      const request = await admin.post('/purchase-requests', { productId: product.id, quantity: 10 });
+      expect((await admin.patch(`/purchase-requests/${request.body.id}/status`, { status: 'ORDERED' })).status).toBe(200);
+      const changes = await Promise.all(
+        ['RECEIVED', 'CANCELED', 'RECEIVED', 'CANCELED'].map((status) => admin.patch(`/purchase-requests/${request.body.id}/status`, { status })),
+      );
+      expect(changes.filter((r) => r.status === 200), JSON.stringify(changes.map((r) => r.status))).toHaveLength(1);
+      expect(changes.filter((r) => r.status !== 200).every((r) => r.status === 400)).toBe(true);
+    }
+  });
+
+  it('duas alterações das configurações ao mesmo tempo: nenhuma se perde', async () => {
+    const before = (await admin.get('/settings')).body;
+    try {
+      for (let round = 0; round < 5; round++) {
+        const [a, b] = await Promise.all([
+          admin.patch('/settings', { orderCoverageDays: 10 + round }),
+          admin.patch('/settings', { trashRetentionDays: 20 + round }),
+        ]);
+        expect([a.status, b.status]).toEqual([200, 200]);
+        const row = await ctx.prisma.setting.findFirstOrThrow({ where: { key: 'system' } });
+        const saved = row.value as { orderCoverageDays: number; trashRetentionDays: number };
+        expect([saved.orderCoverageDays, saved.trashRetentionDays]).toEqual([10 + round, 20 + round]);
+        const current = (await admin.get('/settings')).body;
+        expect([current.orderCoverageDays, current.trashRetentionDays]).toEqual([10 + round, 20 + round]);
+      }
+    } finally {
+      await admin.patch('/settings', { orderCoverageDays: before.orderCoverageDays, trashRetentionDays: before.trashRetentionDays });
+    }
+  });
+
+  it('produto virando kit enquanto recebe uma entrada: kit nunca fica com estoque próprio', async () => {
+    const component = await seedProduct(ctx.prisma, { name: 'Sabonete', sku: 'SAB1', salePrice: 3, stock: 100 });
+    const pin = { headers: { 'x-operation-pin': ADMIN_PIN } };
+    for (let round = 0; round < 6; round++) {
+      const product = await seedProduct(ctx.prisma, { name: `Kit banho ${round}`, sku: `KITB${round}`, salePrice: 20, stock: 0 });
+      const [toKit, entry] = await Promise.all([
+        admin.request('PATCH', `/products/${product.id}`, { isKit: true, components: [{ productId: component.id, quantity: 2 }] }, pin),
+        admin.request('POST', '/stock/entries', { productId: product.id, type: 'IN_PURCHASE', quantity: 5 }, pin),
+      ]);
+      const saved = await ctx.prisma.product.findUniqueOrThrow({ where: { id: product.id } });
+      expect(ok(toKit.status) !== ok(entry.status), JSON.stringify([toKit.body, entry.body])).toBe(true);
+      // Ou virou kit sem estoque (a entrada foi recusada), ou continua produto com a entrada.
+      expect({ isKit: saved.isKit, stock: Number(saved.currentStock) }).toEqual(saved.isKit ? { isKit: true, stock: 0 } : { isKit: false, stock: 5 });
     }
   });
 

@@ -19,6 +19,7 @@ import { Permission } from '../../common/auth/permissions';
 import { toNumber } from '../../common/decimal';
 import { badRequest, conflict, notFound } from '../../common/errors';
 import { Paginated, PaginationQueryDto, toSkipTake } from '../../common/pagination';
+import { lockProduct, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 
@@ -125,24 +126,29 @@ class PurchaseRequestsService {
   }
 
   async create(dto: CreatePurchaseRequestDto, actor: AuthUser, ip: string) {
-    const product = await this.prisma.product.findFirst({ where: { id: dto.productId, deletedAt: null } });
-    if (!product) throw notFound('Produto');
+    // Com o produto travado: a solicitação automática (baixa de estoque) usa a mesma trava,
+    // então nem duas manuais nem uma manual e uma automática abrem duas para o mesmo produto.
+    const request = await transactionWithRetry(this.prisma, async (tx) => {
+      await lockProduct(tx, dto.productId);
+      const product = await tx.product.findFirst({ where: { id: dto.productId, deletedAt: null } });
+      if (!product) throw notFound('Produto');
 
-    const open = await this.prisma.purchaseRequest.findFirst({
-      where: { productId: product.id, status: { in: [PENDING, ORDERED] } },
-    });
-    if (open) throw conflict('Já existe uma solicitação em aberto para este produto');
+      const open = await tx.purchaseRequest.findFirst({
+        where: { productId: product.id, status: { in: [PENDING, ORDERED] } },
+      });
+      if (open) throw conflict('Já existe uma solicitação em aberto para este produto');
 
-    const request = await this.prisma.purchaseRequest.create({
-      data: {
-        productId: product.id,
-        suggestedQuantity: dto.quantity,
-        stockAtRequest: product.currentStock,
-        reorderPoint: product.reorderPoint,
-        note: dto.note,
-        createdById: actor.id,
-      },
-      include: requestInclude,
+      return tx.purchaseRequest.create({
+        data: {
+          productId: product.id,
+          suggestedQuantity: dto.quantity,
+          stockAtRequest: product.currentStock,
+          reorderPoint: product.reorderPoint,
+          note: dto.note,
+          createdById: actor.id,
+        },
+        include: requestInclude,
+      });
     });
     await this.audit.log({ userId: actor.id, action: 'purchase.create', entity: 'purchase', entityId: request.id, ip });
     return toRequestView(request);
@@ -156,11 +162,14 @@ class PurchaseRequestsService {
     }
 
     const closed = status === RECEIVED || status === CANCELED;
-    const updated = await this.prisma.purchaseRequest.update({
-      where: { id },
+    // Só grava se a situação ainda é a que foi conferida: duas mudanças ao mesmo tempo
+    // (ex.: "recebido" e "cancelado") não passam as duas.
+    const { count } = await this.prisma.purchaseRequest.updateMany({
+      where: { id, status: request.status },
       data: { status, closedAt: closed ? new Date() : null },
-      include: requestInclude,
     });
+    if (count === 0) throw badRequest('A situação desta solicitação acabou de mudar. Atualize a tela e tente de novo.');
+    const updated = await this.prisma.purchaseRequest.findUniqueOrThrow({ where: { id }, include: requestInclude });
     await this.audit.log({
       userId: actor.id,
       action: 'purchase.status',

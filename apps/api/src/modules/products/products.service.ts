@@ -4,6 +4,7 @@ import { toNumber } from '../../common/decimal';
 import { badRequest, notFound } from '../../common/errors';
 import { toJson } from '../../common/json';
 import { Paginated, toSkipTake } from '../../common/pagination';
+import { lockProduct, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { calculateIndicators, ConsumptionProfile } from './domain/replenishment';
@@ -155,7 +156,14 @@ export class ProductsService {
     });
     this.assertConsumption(profile);
 
-    const product = await this.prisma.$transaction(async (tx) => {
+    const product = await transactionWithRetry(this.prisma, async (tx) => {
+      // Confere de novo com o produto travado: uma entrada de estoque pode ter chegado depois da leitura acima.
+      await lockProduct(tx, id);
+      const locked = await tx.product.findFirst({ where: { id, deletedAt: null }, select: { isKit: true, currentStock: true } });
+      if (!locked) throw notFound('Produto');
+      if (isKit && !locked.isKit && toNumber(locked.currentStock) !== 0) {
+        throw badRequest('Zere o estoque do produto antes de transformá-lo em kit (kit não tem estoque próprio)');
+      }
       if (components !== undefined || (!isKit && current.isKit)) {
         await tx.kitComponent.deleteMany({ where: { kitId: id } });
         if (isKit && components?.length) {

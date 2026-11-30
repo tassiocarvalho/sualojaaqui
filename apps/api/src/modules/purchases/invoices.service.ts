@@ -7,7 +7,7 @@ import { AppException, badRequest, ErrorCode, notFound } from '../../common/erro
 import { deterministicUuid } from '../../common/ids';
 import { toJson } from '../../common/json';
 import { Paginated, toSkipTake } from '../../common/pagination';
-import { compareIds, lockProduct, transactionWithRetry } from '../../common/prisma/locks';
+import { compareIds, lockInvoice, lockProduct, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { SettingsService } from '../settings/settings.service';
@@ -154,7 +154,9 @@ export class InvoicesService {
   async update(id: string, dto: SaveInvoiceDto, user: AuthUser, ip: string) {
     await this.findDraft(id);
     await this.validate(dto);
-    const invoice = await this.prisma.$transaction(async (tx) => {
+    const invoice = await transactionWithRetry(this.prisma, async (tx) => {
+      // Confere de novo já com a trava: a nota pode ter sido lançada entre a consulta acima e aqui.
+      this.assertDraft(await lockInvoice(tx, id));
       await tx.purchaseInvoiceItem.deleteMany({ where: { invoiceId: id } });
       return tx.purchaseInvoice.update({
         where: { id },
@@ -168,7 +170,8 @@ export class InvoicesService {
 
   async remove(id: string, user: AuthUser, ip: string) {
     const invoice = await this.findDraft(id);
-    await this.prisma.purchaseInvoice.deleteMany({ where: { id, status: PurchaseInvoiceStatus.DRAFT } });
+    const { count } = await this.prisma.purchaseInvoice.deleteMany({ where: { id, status: PurchaseInvoiceStatus.DRAFT } });
+    if (count === 0) await this.findDraft(id); // lançada (ou excluída) nesse meio-tempo
     await this.log(user, ip, 'invoice.delete', id, { number: invoice.number });
   }
 
@@ -251,51 +254,31 @@ export class InvoicesService {
    * fecha as solicitações de pedido em aberto e gera as contas a pagar das parcelas. Tudo ou nada.
    */
   async finalize(id: string, user: AuthUser, ip: string) {
-    const invoice = await this.prisma.purchaseInvoice.findUnique({ where: { id }, include: invoiceInclude });
-    if (!invoice) throw notFound('Nota de entrada');
-    if (invoice.status !== PurchaseInvoiceStatus.DRAFT) throw badRequest('Esta nota já foi lançada');
-    if (invoice.items.length === 0) throw badRequest('A nota não tem itens');
-    const pending = invoice.items.find((item) => !item.productId || !item.product || item.product.deletedAt);
-    if (pending) throw badRequest(`Associe o item ${pending.position} ("${pending.description}") a um produto do cadastro`);
-    const kit = invoice.items.find((item) => item.product?.isKit);
-    if (kit) throw badRequest(`Item ${kit.position}: "${kit.product!.name}" é um kit. Lance a entrada dos produtos que o compõem.`);
-
-    const { totalCents } = invoiceTotals(invoice);
-    if (invoice.declaredTotal !== null && Math.abs(toCents(toNumber(invoice.declaredTotal)) - totalCents) > 1) {
-      throw badRequest(
-        `O total da nota (R$ ${toNumber(invoice.declaredTotal).toFixed(2)}) não confere com a soma dos itens, frete, despesas e desconto (R$ ${fromCents(totalCents).toFixed(2)})`,
-      );
-    }
-    const installments = readInstallments(invoice.installments);
-    const installmentsCents = installments.reduce((sum, i) => sum + toCents(i.amount), 0);
-    if (installments.length && installmentsCents !== totalCents) {
-      throw badRequest(`A soma das parcelas (R$ ${fromCents(installmentsCents).toFixed(2)}) é diferente do total da nota (R$ ${fromCents(totalCents).toFixed(2)})`);
-    }
-
-    let costed: ReturnType<typeof costInvoice>;
-    try {
-      costed = costInvoice(
-        invoice.items.map((item) => ({ quantity: toNumber(item.quantity), factor: toNumber(item.factor), total: toNumber(item.total) })),
-        { freight: toNumber(invoice.freight), otherCosts: toNumber(invoice.otherCosts), discount: toNumber(invoice.discount) },
-      );
-    } catch (error) {
-      if (error instanceof CostingError) throw badRequest(error.message);
-      throw error;
-    }
+    // Conferência rápida antes de abrir a transação: o erro mais comum volta sem travar nada.
+    const draft = await this.prisma.purchaseInvoice.findUnique({ where: { id }, include: invoiceInclude });
+    if (!draft) throw notFound('Nota de entrada');
+    if (draft.status !== PurchaseInvoiceStatus.DRAFT) throw badRequest('Esta nota já foi lançada');
+    this.planFinalize(draft);
 
     const settings = await this.settings.get();
-    const supplierName = invoice.supplier?.tradeName || invoice.supplier?.name;
-    const note = [`Nota ${invoice.documentNumber ?? 's/ nº'}`, supplierName, `entrada nº ${invoice.number}`].filter(Boolean).join(' · ');
     const now = new Date();
 
-    await transactionWithRetry(
+    const done = await transactionWithRetry(
       this.prisma,
       async (tx) => {
-        const { count } = await tx.purchaseInvoice.updateMany({
-          where: { id, status: PurchaseInvoiceStatus.DRAFT },
+        const status = await lockInvoice(tx, id);
+        if (!status) throw notFound('Nota de entrada');
+        if (status !== PurchaseInvoiceStatus.DRAFT) throw badRequest('Esta nota já foi lançada');
+        // Relida com a trava: entram exatamente os itens gravados (o rascunho pode ter sido salvo agora há pouco).
+        const invoice = await tx.purchaseInvoice.findUniqueOrThrow({ where: { id }, include: invoiceInclude });
+        const { costed, totalCents, installments } = this.planFinalize(invoice);
+        const supplierName = invoice.supplier?.tradeName || invoice.supplier?.name;
+        const note = [`Nota ${invoice.documentNumber ?? 's/ nº'}`, supplierName, `entrada nº ${invoice.number}`].filter(Boolean).join(' · ');
+
+        await tx.purchaseInvoice.update({
+          where: { id },
           data: { status: PurchaseInvoiceStatus.FINALIZED, finalizedById: user.id, finalizedAt: now },
         });
-        if (count === 0) throw badRequest('Esta nota já foi lançada');
 
         // Produtos em ordem crescente de id, como no caixa (ver common/prisma/locks.ts): sem deadlock com as vendas.
         const lines = invoice.items
@@ -365,19 +348,60 @@ export class InvoicesService {
             })),
           });
         }
+        return { number: invoice.number, totalCents, items: invoice.items.length };
       },
       { maxWait: 10_000, timeout: 60_000 },
     );
 
-    await this.log(user, ip, 'invoice.finalize', id, { number: invoice.number, total: fromCents(totalCents), items: invoice.items.length });
+    await this.log(user, ip, 'invoice.finalize', id, { number: done.number, total: fromCents(done.totalCents), items: done.items });
     return this.findOne(id);
+  }
+
+  /**
+   * Confere se a nota pode ser lançada e calcula o custo de cada item e as parcelas.
+   * Roda antes da transação (resposta rápida) e de novo dentro dela, sobre os itens já travados.
+   */
+  private planFinalize(invoice: InvoiceRow) {
+    if (invoice.items.length === 0) throw badRequest('A nota não tem itens');
+    const pending = invoice.items.find((item) => !item.productId || !item.product || item.product.deletedAt);
+    if (pending) throw badRequest(`Associe o item ${pending.position} ("${pending.description}") a um produto do cadastro`);
+    const kit = invoice.items.find((item) => item.product?.isKit);
+    if (kit) throw badRequest(`Item ${kit.position}: "${kit.product!.name}" é um kit. Lance a entrada dos produtos que o compõem.`);
+
+    const { totalCents } = invoiceTotals(invoice);
+    if (invoice.declaredTotal !== null && Math.abs(toCents(toNumber(invoice.declaredTotal)) - totalCents) > 1) {
+      throw badRequest(
+        `O total da nota (R$ ${toNumber(invoice.declaredTotal).toFixed(2)}) não confere com a soma dos itens, frete, despesas e desconto (R$ ${fromCents(totalCents).toFixed(2)})`,
+      );
+    }
+    const installments = readInstallments(invoice.installments);
+    const installmentsCents = installments.reduce((sum, i) => sum + toCents(i.amount), 0);
+    if (installments.length && installmentsCents !== totalCents) {
+      throw badRequest(`A soma das parcelas (R$ ${fromCents(installmentsCents).toFixed(2)}) é diferente do total da nota (R$ ${fromCents(totalCents).toFixed(2)})`);
+    }
+
+    try {
+      const costed = costInvoice(
+        invoice.items.map((item) => ({ quantity: toNumber(item.quantity), factor: toNumber(item.factor), total: toNumber(item.total) })),
+        { freight: toNumber(invoice.freight), otherCosts: toNumber(invoice.otherCosts), discount: toNumber(invoice.discount) },
+      );
+      return { costed, totalCents, installments };
+    } catch (error) {
+      if (error instanceof CostingError) throw badRequest(error.message);
+      throw error;
+    }
   }
 
   private async findDraft(id: string) {
     const invoice = await this.prisma.purchaseInvoice.findUnique({ where: { id } });
     if (!invoice) throw notFound('Nota de entrada');
-    if (invoice.status !== PurchaseInvoiceStatus.DRAFT) throw badRequest('Nota já lançada: não pode ser alterada');
+    this.assertDraft(invoice.status);
     return invoice;
+  }
+
+  private assertDraft(status: string | null) {
+    if (!status) throw notFound('Nota de entrada');
+    if (status !== PurchaseInvoiceStatus.DRAFT) throw badRequest('Nota já lançada: não pode ser alterada');
   }
 
   private async validate(dto: SaveInvoiceDto) {

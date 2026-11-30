@@ -6,7 +6,7 @@ type Tx = Prisma.TransactionClient;
  * Travas de linha das operações que mexem em dinheiro ou estoque.
  *
  * Ordem das travas (sempre a mesma, para duas transações nunca esperarem uma pela outra):
- *   1. o caixa (turno);
+ *   1. o caixa (turno) ou a nota de entrada;
  *   2. a venda;
  *   3. o cliente (fiado);
  *   4. o vale-troca e as parcelas;
@@ -37,6 +37,15 @@ export async function lockCashSession(tx: Tx, sessionId: string, mode: 'share' |
     mode === 'exclusive'
       ? await tx.$queryRaw<{ status: string }[]>`SELECT status::text AS status FROM cash_sessions WHERE id = ${sessionId}::uuid FOR NO KEY UPDATE`
       : await tx.$queryRaw<{ status: string }[]>`SELECT status::text AS status FROM cash_sessions WHERE id = ${sessionId}::uuid FOR SHARE`;
+  return rows[0]?.status ?? null;
+}
+
+/**
+ * Trava a nota de entrada: salvar o rascunho, excluir e lançar a mesma nota passam um de cada vez,
+ * e o lançamento usa exatamente os itens gravados. Devolve a situação dela (null se não existe).
+ */
+export async function lockInvoice(tx: Tx, invoiceId: string): Promise<string | null> {
+  const rows = await tx.$queryRaw<{ status: string }[]>`SELECT status::text AS status FROM purchase_invoices WHERE id = ${invoiceId}::uuid FOR NO KEY UPDATE`;
   return rows[0]?.status ?? null;
 }
 

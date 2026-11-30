@@ -71,7 +71,7 @@ export class StockService {
    */
   async register(command: RegisterMovementCommand) {
     const settings = await this.settings.get();
-    return this.prisma.$transaction((tx) =>
+    return transactionWithRetry(this.prisma, (tx) =>
       this.registerInTransaction(tx, command, {
         allowNegative: settings.allowNegativeStock,
         coverageDays: settings.orderCoverageDays,
@@ -223,14 +223,17 @@ export class StockService {
   ) {
     const guard = entry || allowNegative ? {} : { currentStock: { gte: quantity } };
     const notTrashed = allowTrashed ? {} : { deletedAt: null };
+    // isKit no próprio UPDATE: se o produto virou kit enquanto esta transação esperava a trava, o
+    // PostgreSQL reavalia o filtro sobre a linha nova e não mexe no saldo.
     const { count } = await tx.product.updateMany({
-      where: { id: productId, ...notTrashed, ...guard },
+      where: { id: productId, isKit: false, ...notTrashed, ...guard },
       data: { currentStock: entry ? { increment: quantity } : { decrement: quantity } },
     });
     if (count === 1) return;
 
     const product = await tx.product.findFirst({ where: { id: productId, ...notTrashed } });
     if (!product) throw notFound('Produto');
+    if (product.isKit) throw badRequest(`"${product.name}" é um kit: o estoque é o dos itens que o compõem`);
     throw new AppException(
       HttpStatus.CONFLICT,
       `Estoque insuficiente: saldo atual de "${product.name}" é ${toNumber(product.currentStock)}`,
