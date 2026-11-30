@@ -187,6 +187,57 @@ describe('concorrência', () => {
     expect(await open()).toBe(50);
   });
 
+  it('fiado: recebimento junto com cancelamento ou devolução da venda não deixa parcela paga de venda cancelada nem pago maior que a dívida', async () => {
+    const methods = (await admin.get('/payment-methods')).body as { id: string; code: string | null }[];
+    const onAccount = methods.find((m) => m.code === 'ON_ACCOUNT')!;
+    const product = await seedProduct(ctx.prisma, { name: 'Arroz no fiado', sku: 'ARZF', salePrice: 10, stock: 1000 });
+    const sessionId = await openSession(500);
+
+    for (let round = 0; round < 8; round++) {
+      const customer = await ctx.prisma.customer.create({ data: { name: `Cliente ${round}`, creditLimit: 1000 } });
+      const created = await admin.post('/sales', {
+        ...salePayload(sessionId, [{ productId: product.id, quantity: 10, unitPrice: 10 }]),
+        customerId: customer.id,
+        payments: [{ methodId: onAccount.id, amount: 100 }],
+      });
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      const sale = created.body.sale as { id: string; items: { id: string }[] };
+      const receipt = (amount: number) => admin.post('/receipts', { id: newId(), sessionId, customerId: customer.id, methodId: cash.id, amount });
+
+      const [received, other] = await Promise.all(
+        round % 2 === 0
+          ? [receipt(30), admin.post(`/sales/${sale.id}/cancel`, { reason: 'Teste de concorrência' })]
+          : [
+              receipt(80),
+              admin.post('/returns', {
+                id: newId(),
+                saleId: sale.id,
+                sessionId,
+                items: [{ saleItemId: sale.items[0].id, quantity: 5, restock: true }],
+                refundMethod: 'ACCOUNT',
+                reason: 'Teste de concorrência',
+              }),
+            ],
+      );
+      const rows = await ctx.prisma.receivable.findMany({ where: { saleId: sale.id } });
+      const label = JSON.stringify({ round, received: [received.status, received.body], other: [other.status, other.body], rows });
+      // Nunca pago maior que a parcela.
+      for (const row of rows) expect(Number(row.paidAmount), label).toBeLessThanOrEqual(Number(row.amount));
+      // As duas não podem passar: ou o recebimento chega antes (e o cancelamento/devolução é recusado ou
+      // abate só o que falta), ou chega depois (e não encontra a dívida).
+      expect(ok(received.status) && ok(other.status), label).toBe(false);
+      expect(ok(received.status) || ok(other.status), label).toBe(true);
+      if (round % 2 === 0 && ok(other.status)) {
+        // Venda cancelada: nada recebido nas parcelas dela.
+        expect(rows.every((r) => r.status === 'CANCELED' && Number(r.paidAmount) === 0), label).toBe(true);
+      }
+      // O que o cliente deve bate com o que aconteceu.
+      const due = rows.filter((r) => r.status === 'OPEN').reduce((sum, r) => sum + Number(r.amount) - Number(r.paidAmount), 0);
+      const expected = round % 2 === 0 ? (ok(other.status) ? 0 : 70) : ok(received.status) ? 20 : 50;
+      expect(Math.round(due * 100) / 100, label).toBe(expected);
+    }
+  });
+
   it('entrada de nota: custo médio certo e sem travar com vendas dos mesmos produtos ao mesmo tempo', async () => {
     // salePrice 10 → custo inicial 5 (seedProduct usa metade do preço).
     const a = await seedProduct(ctx.prisma, { name: 'Detergente', sku: 'DET1', salePrice: 10, stock: 10 });

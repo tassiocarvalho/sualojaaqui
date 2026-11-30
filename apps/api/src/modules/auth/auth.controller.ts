@@ -67,6 +67,13 @@ export class AuthController {
     return this.auth.getProfile(user.id);
   }
 
+  /** Comprovante do operador, guardado pelo caixa junto de cada venda feita sem internet. */
+  @Get('offline-token')
+  @Header('Cache-Control', 'no-store')
+  offlineToken(@CurrentUser() user: AuthUser) {
+    return this.auth.offlineOperatorToken(user.id);
+  }
+
   @Post('change-password')
   @HttpCode(200)
   @AllowPendingPasswordChange()

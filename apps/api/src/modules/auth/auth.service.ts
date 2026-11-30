@@ -3,6 +3,7 @@ import { JwtService } from '@nestjs/jwt';
 import { Role, User } from '@prisma/client';
 import { randomInt } from 'node:crypto';
 import { AuthUser, SessionPayload } from '../../common/auth/auth-user';
+import { OFFLINE_OPERATOR_AUDIENCE, OFFLINE_OPERATOR_TTL_SECONDS, type OfflineOperatorPayload } from '../../common/auth/offline-operator';
 import { ROLE_PERMISSIONS } from '../../common/auth/permissions';
 import { AppException, badRequest, conflict } from '../../common/errors';
 import { PrismaService } from '../../common/prisma/prisma.service';
@@ -322,6 +323,13 @@ export class AuthService {
   async getProfile(userId: string) {
     const user = await this.prisma.user.findUniqueOrThrow({ where: { id: userId } });
     return toProfile(user);
+  }
+
+  /** Comprovante do operador para as vendas offline (ver common/auth/offline-operator.ts). */
+  async offlineOperatorToken(userId: string) {
+    const payload: OfflineOperatorPayload = { sub: userId, typ: 'offline-operator' };
+    const token = await this.jwt.signAsync(payload, { audience: OFFLINE_OPERATOR_AUDIENCE, expiresIn: OFFLINE_OPERATOR_TTL_SECONDS });
+    return { token, expiresIn: OFFLINE_OPERATOR_TTL_SECONDS };
   }
 
   private signSession(user: User) {

@@ -1,4 +1,4 @@
-import { useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -162,6 +162,15 @@ export function PosPage() {
   const requestAuthorization = useSupervisorAuthorization();
   const printer = usePrinter();
   const { data: paymentMethods = [] } = usePaymentMethods();
+  // Comprovante de quem está no caixa, guardado com cada venda feita sem internet: a fila pode ser
+  // enviada depois com outra pessoa logada, e a venda continua no nome (e com as autorizações) de quem vendeu.
+  const { data: operatorProof } = useQuery({
+    queryKey: ['offline-operator', user?.id],
+    queryFn: () => http.get<{ token: string }>('/auth/offline-token'),
+    enabled: Boolean(user),
+    staleTime: 24 * 60 * 60_000,
+    gcTime: Infinity,
+  });
   const [terminal, setTerminal] = useState(readTerminal);
   const { data: session, isLoading } = useCurrentCash(terminal);
   const [cart, dispatch] = useReducer(cartReducer, terminal, loadCart);
@@ -310,7 +319,12 @@ export function PosPage() {
       completeSale(result.sale, false);
     } catch (error) {
       if (isNetworkError(error)) {
-        await enqueueSale({ id: payload.id, payload, authorizationToken: cart.authorization?.token, total: fromCents(totals.totalCents) });
+        await enqueueSale({
+          id: payload.id,
+          payload: { ...payload, operatorToken: operatorProof?.token },
+          authorizationToken: cart.authorization?.token,
+          total: fromCents(totals.totalCents),
+        });
         completeSale(offlineSale(payload, cart, session, { id: user.id, name: user.name }, paymentMethods), true);
       } else if (error instanceof ApiError && error.code === 'CASH_CLOSED') {
         toast.error('Este caixa foi fechado. Abra um novo caixa para continuar.');

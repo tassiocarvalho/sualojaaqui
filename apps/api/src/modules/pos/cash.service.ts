@@ -1,5 +1,5 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { CashMovementType, CashSessionStatus, Prisma, SaleStatus } from '@prisma/client';
+import { CashMovementType, CashSessionStatus, PaymentKind, Prisma, SaleStatus } from '@prisma/client';
 import { AuthUser } from '../../common/auth/auth-user';
 import { hasPermission, Permission } from '../../common/auth/permissions';
 import { toNumber } from '../../common/decimal';
@@ -166,7 +166,24 @@ export class CashService {
       }),
       this.prisma.cashSession.count({ where }),
     ]);
-    return { items: items.map((s) => this.toListView(s)), total, page: query.page, pageSize: query.pageSize };
+    const late = await this.lateSalesBySession(items.filter((s) => s.status === CashSessionStatus.CLOSED).map((s) => s.id));
+    return {
+      items: items.map((s) => ({ ...this.toListView(s), lateSales: late.get(s.id) ?? null })),
+      total,
+      page: query.page,
+      pageSize: query.pageSize,
+    };
+  }
+
+  /** Vendas que chegaram depois do fechamento, por caixa, numa consulta só (para a lista de caixas). */
+  private async lateSalesBySession(sessionIds: string[]) {
+    if (!sessionIds.length) return new Map<string, { count: number; total: number }>();
+    const rows = await this.prisma.$queryRaw<{ sessionId: string; count: bigint; total: Prisma.Decimal }[]>`
+      SELECT s."sessionId", count(*) AS count, sum(s.total) AS total
+      FROM sales s JOIN cash_sessions c ON c.id = s."sessionId"
+      WHERE s."sessionId" = ANY(${sessionIds}::uuid[]) AND s.status = 'COMPLETED' AND s."createdAt" > c."closedAt"
+      GROUP BY s."sessionId"`;
+    return new Map(rows.map((r) => [r.sessionId, { count: Number(r.count), total: toNumber(r.total) }]));
   }
 
   /** Relatório do turno (abertura, vendas por forma de pagamento, sangrias e fechamento) — usado na reimpressão. */
@@ -181,7 +198,27 @@ export class CashService {
       session.status === CashSessionStatus.CLOSED && session.closingSummary
         ? normalizeCashSummary(session.closingSummary)
         : await this.summarize(session);
-    return this.toView(session, summary);
+    const lateSales = session.status === CashSessionStatus.CLOSED && session.closedAt ? await this.lateSales(session.id, session.closedAt) : null;
+    return { ...this.toView(session, summary), lateSales };
+  }
+
+  /**
+   * Vendas feitas sem internet neste caixa que só chegaram depois do fechamento (o caixa foi fechado em
+   * outro aparelho). O fechamento conferido não muda; elas aparecem à parte e explicam a sobra na gaveta.
+   */
+  private async lateSales(sessionId: string, closedAt: Date) {
+    const sales = await this.prisma.sale.findMany({
+      where: { sessionId, status: SaleStatus.COMPLETED, createdAt: { gt: closedAt } },
+      select: { total: true, change: true, payments: { select: { methodKind: true, amount: true } } },
+    });
+    if (!sales.length) return null;
+    const cents = (value: Prisma.Decimal) => Math.round(toNumber(value) * 100);
+    const totalCents = sales.reduce((sum, s) => sum + cents(s.total), 0);
+    const cashCents = sales.reduce(
+      (sum, s) => sum + s.payments.filter((p) => p.methodKind === PaymentKind.CASH).reduce((paid, p) => paid + cents(p.amount), 0) - cents(s.change),
+      0,
+    );
+    return { count: sales.length, total: totalCents / 100, cash: cashCents / 100 };
   }
 
   async findOpen(sessionId: string, db: Db = this.prisma) {

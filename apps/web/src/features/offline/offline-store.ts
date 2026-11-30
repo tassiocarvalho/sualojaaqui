@@ -41,6 +41,8 @@ export interface SalePayload {
   customerId?: string;
   customerDocument?: string;
   removedItems?: { productId: string; name: string; quantity: number; at: string }[];
+  /** Comprovante de quem vendeu (GET /auth/offline-token): o envio pode ser feito depois por outra pessoa. */
+  operatorToken?: string;
 }
 
 export interface PendingSale {

@@ -173,17 +173,33 @@ export class ReceivablesService {
     });
   }
 
+  /**
+   * Trava o cliente das parcelas da venda — a mesma trava do recebimento. Sem ela, um recebimento
+   * simultâneo poderia pagar uma parcela que o cancelamento está cancelando, ou que a devolução está
+   * diminuindo (e o pago ficaria maior que a dívida). Ordem: caixa → venda → cliente (ver locks.ts).
+   */
+  private async lockSaleCustomer(tx: Tx, saleId: string) {
+    const sale = await tx.sale.findUnique({ where: { id: saleId }, select: { customerId: true } });
+    if (sale?.customerId) await lockCustomer(tx, sale.customerId);
+  }
+
   /** Venda cancelada: cancela o fiado dela (só se nada foi recebido ainda). */
   async cancelForSale(tx: Tx, saleId: string) {
+    await this.lockSaleCustomer(tx, saleId);
     const rows = await tx.receivable.findMany({ where: { saleId, status: { not: ReceivableStatus.CANCELED } } });
     if (rows.some((r) => toNumber(r.paidAmount) > 0)) {
       throw badRequest('O fiado desta venda já tem parcela recebida: faça uma devolução abatendo do fiado em vez de cancelar');
     }
-    await tx.receivable.updateMany({ where: { saleId, status: ReceivableStatus.OPEN }, data: { status: ReceivableStatus.CANCELED, canceledAt: new Date() } });
+    // Só as que continuam sem nenhum pagamento (com o cliente travado, nada muda até o fim da transação).
+    await tx.receivable.updateMany({
+      where: { saleId, status: ReceivableStatus.OPEN, paidAmount: 0 },
+      data: { status: ReceivableStatus.CANCELED, canceledAt: new Date() },
+    });
   }
 
   /** Devolução abatida do fiado da venda (da última parcela para a primeira). */
   async reduceForReturn(tx: Tx, saleId: string, amountCents: number) {
+    await this.lockSaleCustomer(tx, saleId);
     const rows = await tx.receivable.findMany({ where: { saleId, status: ReceivableStatus.OPEN }, orderBy: { installment: 'asc' } });
     let reductions: { id: string; cents: number }[];
     try {
@@ -202,13 +218,15 @@ export class ReceivablesService {
       const amount = fromCents(toCents(toNumber(row.amount)) - cents);
       const paid = toNumber(row.paidAmount);
       const settled = toCents(amount) <= toCents(paid);
-      await tx.receivable.update({
-        where: { id },
+      // Condicionada ao que foi lido: se algo mudou a parcela, a transação é desfeita em vez de gravar por cima.
+      const { count } = await tx.receivable.updateMany({
+        where: { id, status: ReceivableStatus.OPEN, amount: row.amount, paidAmount: row.paidAmount },
         data: {
           amount,
           ...(settled && (paid > 0 ? { status: ReceivableStatus.PAID, paidAt: new Date() } : { status: ReceivableStatus.CANCELED, canceledAt: new Date() })),
         },
       });
+      if (count === 0) throw badRequest('O fiado deste cliente mudou durante a devolução. Tente de novo.');
     }
   }
 
@@ -310,7 +328,7 @@ export class ReceivablesService {
         const settled = paidCents >= toCents(toNumber(row.amount));
         // Trava otimista: se outra baixa mexeu na parcela ao mesmo tempo, a transação é desfeita.
         const { count } = await tx.receivable.updateMany({
-          where: { id: row.id, paidAmount: row.paidAmount, status: ReceivableStatus.OPEN },
+          where: { id: row.id, amount: row.amount, paidAmount: row.paidAmount, status: ReceivableStatus.OPEN },
           data: { paidAmount: fromCents(paidCents), ...(settled && { status: ReceivableStatus.PAID, paidAt: new Date() }) },
         });
         if (count === 0) throw badRequest('O fiado deste cliente mudou durante o recebimento. Tente de novo.');

@@ -175,6 +175,16 @@ export function cashReportDocument(session: CashSession, store: StoreBranding, l
     );
     if (session.closingNote) blocks.push({ kind: 'text', text: `Obs.: ${session.closingNote}`, small: true });
   }
+  if (closed && session.lateSales) {
+    // Vendas feitas sem internet que chegaram depois da contagem: o fechamento não muda, mas a sobra tem explicação.
+    const { count, total, cash } = session.lateSales;
+    blocks.push(
+      { kind: 'separator' },
+      { kind: 'text', text: 'Recebidas depois do fechamento', bold: true },
+      { kind: 'pair', left: count === 1 ? '1 venda feita sem internet' : `${count} vendas feitas sem internet`, right: formatMoney(total) },
+      { kind: 'pair', left: 'Delas, em dinheiro na gaveta', right: formatMoney(cash) },
+    );
+  }
   if (session.movements.length) {
     blocks.push({ kind: 'separator' }, { kind: 'text', text: 'Sangrias e suprimentos', bold: true });
     for (const m of session.movements) {

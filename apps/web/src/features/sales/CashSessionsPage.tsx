@@ -77,6 +77,11 @@ export function CashSessionsPage() {
                         )}
                       >
                         {s.difference === null ? '—' : `${s.difference > 0 ? '+' : ''}${formatMoney(s.difference)}`}
+                        {s.lateSales && (
+                          <span className="block text-xs font-normal text-slate-500">
+                            {s.lateSales.count === 1 ? '1 venda chegou' : `${s.lateSales.count} vendas chegaram`} depois ({formatMoney(s.lateSales.total)})
+                          </span>
+                        )}
                       </td>
                       <td className="text-right whitespace-nowrap">
                         <IconButton label="Imprimir relatório do caixa" onClick={() => void withReport(s.id, printCashReport)}>

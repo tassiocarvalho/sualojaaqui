@@ -77,6 +77,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const loginWithPin = useCallback(
     async (username: string, pin: string) => {
       const profile = await http.post<Profile>('/auth/pin-login', { username, pin });
+      // Mesmo cuidado do login com senha: as respostas guardadas para uso offline eram da conta anterior.
+      await clearOfflineCache();
       resetSession(profile);
       return profile;
     },

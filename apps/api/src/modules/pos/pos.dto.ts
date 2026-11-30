@@ -225,6 +225,15 @@ export class CreateSaleDto {
   @IsOptional()
   @IsBoolean()
   offline?: boolean;
+
+  /**
+   * Venda offline: comprovante de quem vendeu (GET /auth/offline-token no momento da venda).
+   * Quem envia pode ser outra pessoa, logada depois no mesmo caixa (ver common/auth/offline-operator.ts).
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
+  operatorToken?: string;
 }
 
 /** Venda em andamento cancelada inteira no caixa (Esc) antes de finalizar — só para a auditoria. */

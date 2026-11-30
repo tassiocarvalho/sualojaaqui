@@ -401,6 +401,8 @@ export interface CashSession {
   closingNote: string | null;
   summary: CashSummary;
   movements: CashMovement[];
+  /** Vendas feitas sem internet que só chegaram depois do fechamento (não mudam o fechamento conferido). */
+  lateSales?: { count: number; total: number; cash: number } | null;
 }
 
 export interface CashSessionListItem {
@@ -417,6 +419,7 @@ export interface CashSessionListItem {
   expectedCash: number | null;
   countedCash: number | null;
   difference: number | null;
+  lateSales?: { count: number; total: number } | null;
 }
 
 export interface SaleItem {

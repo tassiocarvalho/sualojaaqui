@@ -1,6 +1,8 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
+import { JwtService, TokenExpiredError } from '@nestjs/jwt';
 import { CashSessionStatus, MovementSource, MovementType, PaymentKind, Prisma, SaleStatus } from '@prisma/client';
 import { AuthUser } from '../../common/auth/auth-user';
+import { OFFLINE_OPERATOR_AUDIENCE, type OfflineOperatorPayload } from '../../common/auth/offline-operator';
 import { hasPermission, Permission } from '../../common/auth/permissions';
 import { toNumber } from '../../common/decimal';
 import { AppException, badRequest, ErrorCode, notFound } from '../../common/errors';
@@ -21,6 +23,8 @@ import { StoreCreditsService } from './store-credits.service';
 import { SupervisorAuthorizationService } from './supervisor-authorization.service';
 
 const money = (value: number) => value.toFixed(2).replace('.', ',');
+/** De onde veio o operador da venda: quem enviou, o comprovante offline ou um comprovante vencido. */
+type OperatorProof = 'sender' | 'token' | 'expired';
 const cashClosed = (message = 'Este caixa já foi fechado') => new AppException(HttpStatus.CONFLICT, message, ErrorCode.CASH_CLOSED);
 
 /** Itens de estoque de um item vendido: o próprio produto ou, no kit, os itens dele (composição da venda). */
@@ -41,6 +45,7 @@ export class SalesService {
     private readonly authorization: SupervisorAuthorizationService,
     private readonly credits: StoreCreditsService,
     private readonly receivables: ReceivablesService,
+    private readonly jwt: JwtService,
   ) {}
 
   /**
@@ -51,9 +56,16 @@ export class SalesService {
     const existing = await this.findExisting(dto.id);
     if (existing) return { sale: existing, duplicated: true };
 
+    const offline = dto.offline === true;
     const session = await this.prisma.cashSession.findUnique({ where: { id: dto.sessionId } });
     if (!session) throw notFound('Caixa');
-    if (session.status !== CashSessionStatus.OPEN) throw cashClosed();
+    // Venda offline que chega depois do fechamento (o caixa foi fechado em outro aparelho): ela aconteceu
+    // no balcão e o dinheiro está na gaveta. Entra no turno dela sem mudar o fechamento já conferido;
+    // o relatório do caixa mostra à parte o que chegou depois. Venda online num caixa fechado continua recusada.
+    if (session.status !== CashSessionStatus.OPEN && !offline) throw cashClosed();
+
+    // Quem vendeu (na venda offline, pode não ser quem está enviando agora). Autorizações e o nome na venda são dele.
+    const { operator, proof } = await this.resolveOperator(dto, user);
 
     const productIds = [...new Set(dto.items.map((item) => item.productId))];
     const products = await this.prisma.product.findMany({
@@ -63,7 +75,6 @@ export class SalesService {
     const byId = new Map(products.map((p) => [p.id, p]));
     for (const item of dto.items) if (!byId.has(item.productId)) throw notFound('Produto da venda');
 
-    const offline = dto.offline === true;
     const divergences = this.checkPrices(dto, byId, offline);
     const payments = await this.resolvePayments(dto, offline);
     const customer = await this.resolveCustomer(dto, payments, offline);
@@ -86,7 +97,7 @@ export class SalesService {
     const settings = await this.settings.get();
     const discountAuthorizedById =
       totals.maxDiscountPercent > settings.pos.maxDiscountPercent
-        ? await this.authorization.resolve(user, Permission.POS_DISCOUNT, token, {
+        ? await this.authorization.resolve(operator, Permission.POS_DISCOUNT, token, {
             scope: dto.id,
             reason: `Desconto acima de ${settings.pos.maxDiscountPercent}%`,
           })
@@ -97,7 +108,9 @@ export class SalesService {
       // Ordem das travas: caixa → cliente → vale → produtos (ver common/prisma/locks.ts).
       result = await transactionWithRetry(this.prisma, async (tx) => {
         // O fechamento do caixa espera esta venda terminar (ou ela encontra o caixa já fechado).
-        if ((await lockCashSession(tx, session.id, 'share')) !== CashSessionStatus.OPEN) throw cashClosed();
+        const status = await lockCashSession(tx, session.id, 'share');
+        const afterClose = offline && status === CashSessionStatus.CLOSED;
+        if (status !== CashSessionStatus.OPEN && !afterClose) throw cashClosed();
 
         // Fiado: o limite é conferido com o cliente travado — duas vendas simultâneas não estouram o limite.
         let creditAuthorizedById: string | null = null;
@@ -106,7 +119,7 @@ export class SalesService {
           creditAuthorizedById = await this.receivables.assertCredit(
             customer.id!,
             fromCents(onAccountCents),
-            { user, token, saleId: dto.id, offline },
+            { user: operator, token, saleId: dto.id, offline },
             tx,
           );
         }
@@ -115,7 +128,10 @@ export class SalesService {
           data: {
             id: dto.id,
             sessionId: session.id,
-            operatorId: user.id,
+            // Hora da gravação tirada depois da trava do caixa: comparada com o fechamento, diz quais
+            // vendas chegaram depois dele (uma que esperou o fechamento terminar fica com hora posterior).
+            createdAt: new Date(),
+            operatorId: operator.id,
             grossTotal: fromCents(totals.grossCents),
             itemsDiscount: fromCents(totals.itemsDiscountCents),
             orderDiscountType: dto.orderDiscount?.value ? dto.orderDiscount.type : null,
@@ -177,7 +193,7 @@ export class SalesService {
         // Vale-troca: desconta o saldo (vales em ordem de id, como as outras travas). Fiado: gera as parcelas a receber.
         const creditPayments = payments.filter((p) => p.method.kind === PaymentKind.STORE_CREDIT).sort((a, b) => compareIds(a.storeCreditId!, b.storeCreditId!));
         for (const p of creditPayments) {
-          await this.credits.redeem(tx, { creditId: p.storeCreditId!, amount: p.amount, saleId: dto.id, userId: user.id, offline });
+          await this.credits.redeem(tx, { creditId: p.storeCreditId!, amount: p.amount, saleId: dto.id, userId: operator.id, offline });
         }
         if (onAccountCents) {
           await this.receivables.createForSale(tx, {
@@ -205,10 +221,10 @@ export class SalesService {
         });
         await this.stock.registerManyInTransaction(
           tx,
-          lines.map((line) => ({ ...line, type: MovementType.OUT_SALE, source: MovementSource.PDV, userId: user.id, occurredAt: dto.occurredAt })),
+          lines.map((line) => ({ ...line, type: MovementType.OUT_SALE, source: MovementSource.PDV, userId: operator.id, occurredAt: dto.occurredAt })),
           { allowNegative, coverageDays: settings.orderCoverageDays, allowTrashed: offline },
         );
-        return { row: await tx.sale.findUniqueOrThrow({ where: { id: created.id }, include: saleInclude }), creditAuthorizedById };
+        return { row: await tx.sale.findUniqueOrThrow({ where: { id: created.id }, include: saleInclude }), creditAuthorizedById, afterClose };
       });
     } catch (error) {
       // A mesma venda chegou duas vezes ao mesmo tempo (reenvio offline): devolve a que foi gravada.
@@ -220,8 +236,8 @@ export class SalesService {
     }
 
     const view = toSaleView(result.row);
-    const { creditAuthorizedById } = result;
-    await this.auditSale(view, dto, divergences, user, ip);
+    const { creditAuthorizedById, afterClose } = result;
+    await this.auditSale(view, dto, divergences, user, ip, { operator, proof, afterClose, sessionId: session.id });
     if (creditAuthorizedById) {
       await this.audit.log({
         userId: user.id,
@@ -446,19 +462,70 @@ export class SalesService {
     return divergences;
   }
 
+  /**
+   * Quem fez a venda. Online, é quem está logado. Offline, é quem estava logado no caixa na hora da venda,
+   * provado pelo comprovante assinado pelo servidor (ver common/auth/offline-operator.ts): o envio pode
+   * acontecer depois, com outra pessoa logada, e as autorizações de supervisor estão presas a quem vendeu.
+   */
+  private async resolveOperator(dto: CreateSaleDto, sender: AuthUser): Promise<{ operator: AuthUser; proof: OperatorProof }> {
+    if (dto.offline !== true || !dto.operatorToken) return { operator: sender, proof: 'sender' };
+    let payload: OfflineOperatorPayload;
+    try {
+      payload = await this.jwt.verifyAsync<OfflineOperatorPayload>(dto.operatorToken, { audience: OFFLINE_OPERATOR_AUDIENCE });
+    } catch (error) {
+      // Vencido (venda parada na fila por semanas): ela aconteceu; fica no nome de quem envia, e a auditoria registra.
+      if (error instanceof TokenExpiredError) return { operator: sender, proof: 'expired' };
+      throw badRequest('Comprovante do operador inválido');
+    }
+    if (payload.typ !== 'offline-operator') throw badRequest('Comprovante do operador inválido');
+    if (payload.sub === sender.id) return { operator: sender, proof: 'token' };
+
+    const user = await this.prisma.user.findUnique({ where: { id: payload.sub } });
+    if (!user || !hasPermission(user.role, Permission.POS_SELL)) throw badRequest('Comprovante do operador inválido');
+    // Pode ter sido desativado depois: a venda aconteceu enquanto ele estava no caixa.
+    return {
+      operator: {
+        id: user.id,
+        name: user.name,
+        username: user.username,
+        role: user.role,
+        email: user.email,
+        mustChangePassword: false,
+        hasPin: user.pinHash !== null,
+        termsAccepted: true,
+      },
+      proof: 'token',
+    };
+  }
+
   private async auditSale(
     sale: SaleView,
     dto: CreateSaleDto,
     divergences: { productId: string; name: string; charged: number; registered: number }[],
     user: AuthUser,
     ip: string,
+    origin: { operator: AuthUser; proof: OperatorProof; afterClose: boolean; sessionId: string },
   ) {
-    const base = { userId: user.id, entity: 'sale', entityId: sale.id, ip };
+    // Quem registrou foi o operador; quem enviou (sincronização offline) pode ser outra pessoa.
+    const base = { userId: origin.operator.id, entity: 'sale', entityId: sale.id, ip };
     await this.audit.log({
       ...base,
       action: 'sale.create',
-      details: { number: sale.number, total: sale.total, offline: sale.offline },
+      details: {
+        number: sale.number,
+        total: sale.total,
+        offline: sale.offline,
+        ...(origin.operator.id !== user.id && { sentById: user.id }),
+        ...(origin.proof === 'expired' && { operatorProof: 'vencido: venda no nome de quem enviou' }),
+      },
     });
+    if (origin.afterClose) {
+      await this.audit.log({
+        ...base,
+        action: 'sale.after-close',
+        details: { number: sale.number, total: sale.total, sessionId: origin.sessionId, sentById: user.id },
+      });
+    }
     const discount = sale.itemsDiscount + sale.orderDiscount;
     if (discount > 0) {
       await this.audit.log({
