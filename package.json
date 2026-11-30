@@ -41,6 +41,8 @@
     "esbuild@0.28.2": true
   },
   "overrides": {
-    "deepmerge-ts": "^8.0.2"
+    "deepmerge-ts": "^8.0.2",
+    "effect": "^3.22.5",
+    "zod": "^4.6.7"
   }
 }

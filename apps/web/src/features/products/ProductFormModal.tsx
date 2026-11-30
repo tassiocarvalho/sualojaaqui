@@ -20,13 +20,13 @@ const emptyToUndefined = (value: unknown) => (value === '' || value === null ? u
 const quantity = (message: string) =>
   z.preprocess(
     emptyToUndefined,
-    z.coerce.number({ invalid_type_error: message }).min(0, 'Não pode ser negativo').max(1_000_000, 'Valor muito alto').optional(),
+    z.coerce.number({ error: message }).min(0, 'Não pode ser negativo').max(1_000_000, 'Valor muito alto').optional(),
   );
 
 /** Preço em reais: aceita "12,90", "1.234,56" ou "12.90". Vazio = não informado. */
 const money = z.preprocess(
   (value) => (typeof value === 'string' ? (value.trim() === '' ? undefined : parseMoney(value)) : value),
-  z.number({ invalid_type_error: 'Valor inválido' }).min(0, 'Não pode ser negativo').max(1_000_000, 'Valor muito alto').optional(),
+  z.number({ error: 'Valor inválido' }).min(0, 'Não pode ser negativo').max(1_000_000, 'Valor muito alto').optional(),
 );
 
 const schema = z
@@ -48,7 +48,7 @@ const schema = z
     maxDailyConsumption: quantity('Informe o consumo máximo'),
     leadTimeDays: z.preprocess(
       emptyToUndefined,
-      z.coerce.number({ invalid_type_error: 'Informe o prazo' }).int('Use dias inteiros').min(0).max(365).optional(),
+      z.coerce.number({ error: 'Informe o prazo' }).int('Use dias inteiros').min(0).max(365).optional(),
     ),
     initialStock: z.preprocess(emptyToUndefined, z.coerce.number().min(0, 'Não pode ser negativo').optional()),
     costPrice: money,
@@ -64,10 +64,10 @@ const schema = z
       ['leadTimeDays', 'Informe o prazo'],
     ] as const;
     for (const [path, message] of required) {
-      if (data[path] === undefined) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
+      if (data[path] === undefined) ctx.addIssue({ code: 'custom', path: [path], message });
     }
     if ((data.maxDailyConsumption ?? 0) < (data.avgDailyConsumption ?? 0)) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['maxDailyConsumption'], message: 'Deve ser maior ou igual ao consumo médio' });
+      ctx.addIssue({ code: 'custom', path: ['maxDailyConsumption'], message: 'Deve ser maior ou igual ao consumo médio' });
     }
   });
 

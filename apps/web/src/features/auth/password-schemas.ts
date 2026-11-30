@@ -39,7 +39,7 @@ export const firstAccessSchema = (options: { withPin: boolean; withEmail: boolea
         ? z.string().trim().min(1, 'Informe o seu e-mail').email('E-mail inválido')
         : z.union([z.literal(''), z.string().trim().email('E-mail inválido')]).optional(),
       acceptTerms: options.withTerms
-        ? z.literal(true, { errorMap: () => ({ message: 'É preciso aceitar o termo para continuar' }) })
+        ? z.literal(true, { error: 'É preciso aceitar o termo para continuar' })
         : z.boolean().optional(),
     })
     .refine((data) => data.newPassword === data.confirmPassword, {
