@@ -20,6 +20,8 @@ const FILE_PATTERN = /^vl-estoque-(\d{4}-\d{2}-\d{2})\.vlbak$/;
 const LEGACY_PATTERN = /^vl-estoque-(\d{4}-\d{2}-\d{2})\.json\.gz$/;
 const KEEP_DAYS = 30;
 const FORMAT_VERSION = 1;
+/** Parâmetros por INSERT em lote (o limite do PostgreSQL é 65.535). */
+const MAX_PARAMS = 30_000;
 
 /** Procura a pasta do Google Drive para computador ("G:\Meu Drive", ou espelhada na pasta do usuário). */
 export function findGoogleDrive() {
@@ -142,6 +144,53 @@ export function createBackupService({ connection, log }) {
     return target;
   }
 
+  /** Insere as linhas em lotes (uma ida ao banco a cada várias centenas de linhas, não uma por linha). */
+  async function insertRows(client, table, columns, rows) {
+    let batch = [];
+    let batchColumns = null;
+    const flush = async () => {
+      if (!batch.length) return;
+      const width = batchColumns.length;
+      const values = batch.flat();
+      const tuples = batch.map((_, r) => `(${batchColumns.map((_, c) => `$${r * width + c + 1}`).join(', ')})`);
+      await client.query(
+        `INSERT INTO ${pg.escapeIdentifier(table)} (${batchColumns.map((c) => pg.escapeIdentifier(c.name)).join(', ')}) VALUES ${tuples.join(', ')}`,
+        values,
+      );
+      batch = [];
+    };
+    for (const row of rows) {
+      // Só as colunas que existem hoje; colunas novas ficam com o valor padrão.
+      const present = columns.filter((c) => c.name in row);
+      const sameShape = batchColumns && present.length === batchColumns.length && present.every((c, i) => c === batchColumns[i]);
+      // O PostgreSQL aceita até 65.535 parâmetros por comando.
+      if (!sameShape || (batch.length + 1) * present.length > MAX_PARAMS) {
+        await flush();
+        batchColumns = present;
+      }
+      batch.push(present.map((c) => (c.json && row[c.name] !== null ? JSON.stringify(row[c.name]) : row[c.name])));
+    }
+    await flush();
+  }
+
+  /**
+   * Numeração automática (vendas, notas, turnos...) logo depois do maior número restaurado. Sem isso,
+   * num computador novo a sequência começa do 1 e a primeira venda depois da restauração repete um número.
+   */
+  async function resetSequences(client) {
+    const { rows } = await client.query(`
+      SELECT table_name, column_name, pg_get_serial_sequence(quote_ident(table_name), column_name) AS sequence
+      FROM information_schema.columns
+      WHERE table_schema = 'public' AND column_default LIKE 'nextval(%'`);
+    for (const { table_name: table, column_name: column, sequence } of rows) {
+      if (!sequence) continue;
+      await client.query(
+        `SELECT setval($1, COALESCE((SELECT MAX(${pg.escapeIdentifier(column)}) FROM ${pg.escapeIdentifier(table)}), 0) + 1, false)`,
+        [sequence],
+      );
+    }
+  }
+
   /** Substitui todos os dados pelos do backup. Roda numa transação: se algo falhar, nada muda. */
   async function restore(file, recoveryKey) {
     const payload = readBackup(file, recoveryKey);
@@ -157,17 +206,9 @@ export function createBackupService({ connection, log }) {
           const columns = tables.get(table);
           if (!columns) continue; // tabela que não existe mais nesta versão
           if (!Array.isArray(rows)) throw new Error(`Backup inválido: tabela ${table}`);
-          for (const row of rows) {
-            // Só as colunas que existem hoje; colunas novas ficam com o valor padrão.
-            const present = columns.filter((c) => c.name in row);
-            const values = present.map((c) => (c.json && row[c.name] !== null ? JSON.stringify(row[c.name]) : row[c.name]));
-            await client.query(
-              `INSERT INTO ${pg.escapeIdentifier(table)} (${present.map((c) => pg.escapeIdentifier(c.name)).join(', ')})
-               VALUES (${present.map((_, i) => `$${i + 1}`).join(', ')})`,
-              values,
-            );
-          }
+          await insertRows(client, table, columns, rows);
         }
+        await resetSequences(client);
         await client.query('COMMIT');
       } catch (error) {
         await client.query('ROLLBACK');

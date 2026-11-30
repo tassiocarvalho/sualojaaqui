@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { type ChildProcess, execFileSync } from 'node:child_process';
 import { arch, platform } from 'node:os';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -47,11 +47,18 @@ export default async function setup(project: TestProject) {
     stop = async () => {
       // O stop() da biblioteca falha no Windows e deixa o servidor no ar: desliga pelo pg_ctl.
       const { pg_ctl: pgCtl } = await import(`@embedded-postgres/${platform() === 'win32' ? 'windows' : platform()}-${arch()}`);
+      const server = cluster as unknown as { process?: ChildProcess };
+      const child = server.process;
+      const exited = child && child.exitCode === null ? new Promise((done) => child.once('exit', done)) : Promise.resolve();
       try {
         execFileSync(pgCtl, ['stop', '-D', join(dir, 'data'), '-m', 'fast', '-w'], { stdio: 'ignore', windowsHide: true });
       } catch {
         /* já estava desligado */
       }
+      await Promise.race([exited, new Promise((done) => setTimeout(done, 10_000).unref())]);
+      // A biblioteca tem um gancho de saída que para o servidor de novo e espera um "exit" que já
+      // aconteceu: sem limpar a referência, o vitest fica 10 s preso no fim ("prevents Vite server from exiting").
+      server.process = undefined;
       rmSync(dir, { recursive: true, force: true });
     };
   }
