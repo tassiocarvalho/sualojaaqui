@@ -19,13 +19,21 @@ export class ApiError extends Error {
   }
 }
 
-/** Falha de rede: sem internet ou servidor fora do ar. */
+/** Falha de rede: sem internet, servidor fora do ar ou servidor que não respondeu a tempo. */
 export class NetworkError extends Error {
-  constructor() {
-    super('Sem conexão com o servidor');
+  constructor(message = 'Sem conexão com o servidor') {
+    super(message);
     this.name = 'NetworkError';
   }
 }
+
+/**
+ * Tempo máximo de uma requisição. Sem limite, uma rede "meio caída" (Wi-Fi conectado, servidor
+ * inalcançável) deixa a tela esperando por minutos; com ele, a falha vira NetworkError e o caixa
+ * segue offline. Operações demoradas (importações) passam um limite maior.
+ */
+export const DEFAULT_TIMEOUT_MS = 30_000;
+const TIMEOUT_MESSAGE = 'O servidor demorou para responder';
 
 export const isNetworkError = (error: unknown): error is NetworkError => error instanceof NetworkError;
 export const isCanceled = (error: unknown) => error instanceof ApiError && error.code === 'CANCELED';
@@ -62,11 +70,14 @@ interface RequestOptions {
   headers?: Record<string, string>;
   /** Envio em segundo plano (sincronização): nunca abre diálogos de PIN ou de autorização. */
   silent?: boolean;
+  /** Limite de tempo desta requisição (padrão: DEFAULT_TIMEOUT_MS). */
+  timeoutMs?: number;
 }
 
 export interface PostOptions {
   headers?: Record<string, string>;
   silent?: boolean;
+  timeoutMs?: number;
 }
 
 function buildUrl(path: string, query?: Record<string, QueryValue>) {
@@ -87,20 +98,31 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   if (options.body !== undefined) headers['Content-Type'] = 'application/json';
   if (options.pin) headers['X-Operation-Pin'] = options.pin;
 
+  // O limite vale até o fim da leitura da resposta (a conexão pode travar no meio do corpo).
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   let response: Response;
+  let data: any = null;
   try {
-    response = await fetch(buildUrl(path, options.query), {
-      method: options.method ?? 'GET',
-      headers,
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
-      credentials: 'same-origin',
-    });
-  } catch {
-    throw new NetworkError();
+    try {
+      response = await fetch(buildUrl(path, options.query), {
+        method: options.method ?? 'GET',
+        headers,
+        body: options.body === undefined ? undefined : JSON.stringify(options.body),
+        credentials: 'same-origin',
+        signal: controller.signal,
+      });
+    } catch {
+      throw new NetworkError(controller.signal.aborted ? TIMEOUT_MESSAGE : undefined);
+    }
+    if (response.status !== 204) data = await response.json().catch(() => null);
+    // Corpo interrompido pelo limite: não dá para saber o resultado; nunca tratar como sucesso vazio.
+    if (controller.signal.aborted) throw new NetworkError(TIMEOUT_MESSAGE);
+  } finally {
+    clearTimeout(timer);
   }
 
   if (response.status === 204) return undefined as T;
-  const data = await response.json().catch(() => null);
   if (response.ok) return data as T;
 
   // Servidor inacessível através do service worker/proxy.

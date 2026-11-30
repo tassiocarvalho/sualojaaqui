@@ -6,6 +6,7 @@ import { toNumber } from '../../common/decimal';
 import { AppException, badRequest, ErrorCode, notFound } from '../../common/errors';
 import { toJson } from '../../common/json';
 import { Paginated, toSkipTake } from '../../common/pagination';
+import { lockCashSession, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { cashDifference, CashSummary, normalizeCashSummary, summarizeCashSession } from './domain/cash-summary';
@@ -22,6 +23,9 @@ const sessionInclude = {
 } satisfies Prisma.CashSessionInclude;
 
 type SessionWithRelations = Prisma.CashSessionGetPayload<{ include: typeof sessionInclude }>;
+
+/** O Prisma fora de transação ou o cliente de uma transação aberta. */
+type Db = Prisma.TransactionClient;
 
 const cashClosed = (message = 'Este caixa já foi fechado') =>
   new AppException(HttpStatus.CONFLICT, message, ErrorCode.CASH_CLOSED);
@@ -80,16 +84,21 @@ export class CashService {
     const label = dto.type === CashMovementType.WITHDRAWAL ? 'A sangria' : 'O suprimento';
     const authorizedById = await this.authorization.resolve(user, Permission.CASH_MOVEMENT, token, { reason: label });
 
-    if (dto.type === CashMovementType.WITHDRAWAL) {
-      const { expectedCash } = await this.summarize(session);
-      if (dto.amount > expectedCash) {
-        throw badRequest(`Sangria maior que o dinheiro esperado na gaveta (${expectedCash.toFixed(2).replace('.', ',')})`);
+    // Sangria trava o caixa de forma exclusiva: duas sangrias simultâneas não passam juntas da conta
+    // da gaveta, e o fechamento não acontece no meio. Suprimento só precisa que o caixa siga aberto.
+    const withdrawal = dto.type === CashMovementType.WITHDRAWAL;
+    const movement = await transactionWithRetry(this.prisma, async (tx) => {
+      if ((await lockCashSession(tx, sessionId, withdrawal ? 'exclusive' : 'share')) !== CashSessionStatus.OPEN) throw cashClosed();
+      if (withdrawal) {
+        const { expectedCash } = await this.summarize(session, tx);
+        if (dto.amount > expectedCash) {
+          throw badRequest(`Sangria maior que o dinheiro esperado na gaveta (${expectedCash.toFixed(2).replace('.', ',')})`);
+        }
       }
-    }
-
-    const movement = await this.prisma.cashMovement.create({
-      data: { sessionId, type: dto.type, amount: dto.amount, reason: dto.reason, userId: user.id, authorizedById },
-      include: { user: { select: { id: true, name: true } }, authorizedBy: { select: { id: true, name: true } } },
+      return tx.cashMovement.create({
+        data: { sessionId, type: dto.type, amount: dto.amount, reason: dto.reason, userId: user.id, authorizedById },
+        include: { user: { select: { id: true, name: true } }, authorizedBy: { select: { id: true, name: true } } },
+      });
     });
 
     await this.audit.log({
@@ -106,23 +115,29 @@ export class CashService {
   /** Fecha o turno: congela o resumo e a diferença entre o dinheiro contado e o esperado. */
   async close(sessionId: string, dto: CloseCashDto, user: AuthUser, ip: string) {
     const session = await this.findOpen(sessionId);
-    const summary = await this.summarize(session);
-    const difference = cashDifference(dto.countedCash, summary.expectedCash);
 
-    const { count } = await this.prisma.cashSession.updateMany({
-      where: { id: sessionId, status: CashSessionStatus.OPEN },
-      data: {
-        status: CashSessionStatus.CLOSED,
-        closedById: user.id,
-        closedAt: new Date(),
-        expectedCash: summary.expectedCash,
-        countedCash: dto.countedCash,
-        difference,
-        closingSummary: toJson(summary),
-        closingNote: dto.note,
-      },
+    // Trava exclusiva: o fechamento espera as vendas, sangrias e recebimentos em andamento terminarem
+    // e só então soma o turno. O que chegar depois encontra o caixa fechado e é recusado —
+    // nada fica gravado num caixa que já foi conferido.
+    const { summary, difference } = await transactionWithRetry(this.prisma, async (tx) => {
+      if ((await lockCashSession(tx, sessionId, 'exclusive')) !== CashSessionStatus.OPEN) throw cashClosed();
+      const summary = await this.summarize(session, tx);
+      const difference = cashDifference(dto.countedCash, summary.expectedCash);
+      await tx.cashSession.update({
+        where: { id: sessionId },
+        data: {
+          status: CashSessionStatus.CLOSED,
+          closedById: user.id,
+          closedAt: new Date(),
+          expectedCash: summary.expectedCash,
+          countedCash: dto.countedCash,
+          difference,
+          closingSummary: toJson(summary),
+          closingNote: dto.note,
+        },
+      });
+      return { summary, difference };
     });
-    if (count === 0) throw cashClosed();
 
     await this.audit.log({
       userId: user.id,
@@ -169,38 +184,40 @@ export class CashService {
     return this.toView(session, summary);
   }
 
-  async findOpen(sessionId: string) {
-    const session = await this.prisma.cashSession.findUnique({ where: { id: sessionId } });
+  async findOpen(sessionId: string, db: Db = this.prisma) {
+    const session = await db.cashSession.findUnique({ where: { id: sessionId } });
     if (!session) throw notFound('Caixa');
     if (session.status !== CashSessionStatus.OPEN) throw cashClosed();
     return session;
   }
 
-  /** Dinheiro que deveria estar na gaveta agora (sangria e devolução em dinheiro não podem passar disso). */
-  async expectedCash(sessionId: string) {
-    const session = await this.findOpen(sessionId);
-    return (await this.summarize(session)).expectedCash;
+  /**
+   * Dinheiro que deveria estar na gaveta agora (sangria e devolução em dinheiro não podem passar disso).
+   * Dentro de uma transação, passe o `tx` (com o caixa já travado) para a conta não mudar até o fim dela.
+   */
+  async expectedCash(sessionId: string, db: Db = this.prisma) {
+    const session = await this.findOpen(sessionId, db);
+    return (await this.summarize(session, db)).expectedCash;
   }
 
-  private async summarize(session: { id: string; openingAmount: Prisma.Decimal }) {
-    const [sales, movements, activeMethods, receipts, refunds] = await Promise.all([
-      this.prisma.sale.findMany({
-        where: { sessionId: session.id },
-        select: {
-          status: true,
-          total: true,
-          change: true,
-          payments: { select: { paymentMethodId: true, methodName: true, methodKind: true, amount: true } },
-        },
-      }),
-      this.prisma.cashMovement.findMany({ where: { sessionId: session.id }, select: { type: true, amount: true } }),
-      this.prisma.paymentMethod.findMany({ where: { active: true }, orderBy: [{ position: 'asc' }, { name: 'asc' }] }),
-      this.prisma.customerReceipt.findMany({
-        where: { sessionId: session.id },
-        select: { paymentMethodId: true, methodName: true, methodKind: true, amount: true },
-      }),
-      this.prisma.saleReturn.findMany({ where: { sessionId: session.id }, select: { refundMethod: true, total: true } }),
-    ]);
+  private async summarize(session: { id: string; openingAmount: Prisma.Decimal }, db: Db = this.prisma) {
+    // Em sequência: dentro de uma transação as consultas usam a mesma conexão de qualquer forma.
+    const sales = await db.sale.findMany({
+      where: { sessionId: session.id },
+      select: {
+        status: true,
+        total: true,
+        change: true,
+        payments: { select: { paymentMethodId: true, methodName: true, methodKind: true, amount: true } },
+      },
+    });
+    const movements = await db.cashMovement.findMany({ where: { sessionId: session.id }, select: { type: true, amount: true } });
+    const activeMethods = await db.paymentMethod.findMany({ where: { active: true }, orderBy: [{ position: 'asc' }, { name: 'asc' }] });
+    const receipts = await db.customerReceipt.findMany({
+      where: { sessionId: session.id },
+      select: { paymentMethodId: true, methodName: true, methodKind: true, amount: true },
+    });
+    const refunds = await db.saleReturn.findMany({ where: { sessionId: session.id }, select: { refundMethod: true, total: true } });
     return summarizeCashSession(
       toNumber(session.openingAmount),
       sales.map((sale) => ({

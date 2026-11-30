@@ -6,6 +6,7 @@ import { toNumber } from '../../common/decimal';
 import { AppException, badRequest, ErrorCode, notFound } from '../../common/errors';
 import { deterministicUuid } from '../../common/ids';
 import { Paginated, toSkipTake } from '../../common/pagination';
+import { lockCashSession, lockSale, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { dateOnly, localDay, todayIso } from '../finance/dates';
@@ -21,6 +22,9 @@ import { StoreCreditsService } from './store-credits.service';
 import { SupervisorAuthorizationService } from './supervisor-authorization.service';
 
 const NOT_MONEY: PaymentKind[] = [PaymentKind.CASH, PaymentKind.STORE_CREDIT, PaymentKind.ON_ACCOUNT];
+
+const notEnoughCash = (expected: number) =>
+  badRequest(`Não há dinheiro suficiente na gaveta (esperado R$ ${expected.toFixed(2).replace('.', ',')})`);
 
 const returnInclude = {
   sale: { select: { id: true, number: true, occurredAt: true } },
@@ -160,28 +164,14 @@ export class ReturnsService {
     });
 
     if (new Set(dto.items.map((i) => i.saleItemId)).size !== dto.items.length) throw badRequest('Item repetido na devolução');
-    const states = this.itemStates(sale);
-    const lines = dto.items.map((line) => {
-      const found = states.find(({ item }) => item.id === line.saleItemId);
-      if (!found) throw badRequest('Item não pertence a esta venda');
-      try {
-        return { line, item: found.item, cents: refundForItem(found.state, line.quantity) };
-      } catch (error) {
-        if (error instanceof PostSaleError) throw badRequest(`${found.item.productName}: ${error.message}`);
-        throw error;
-      }
-    });
-    const totalCents = lines.reduce((sum, l) => sum + l.cents, 0);
-    if (totalCents <= 0) throw badRequest('Não há valor a devolver nesta seleção');
+    // Conferência antecipada (resposta rápida); a que vale é refeita na transação, com a venda travada.
+    const preview = this.planReturn(sale, dto);
 
     let refundMethodName: string | null = null;
     if (dto.refundMethod === RefundMethod.CASH) {
       if (!dto.sessionId) throw badRequest('Abra o caixa para devolver em dinheiro');
-      const session = await this.cash.findOpen(dto.sessionId);
-      const expected = await this.cash.expectedCash(session.id);
-      if (totalCents > toCents(expected)) {
-        throw badRequest(`Não há dinheiro suficiente na gaveta (esperado R$ ${expected.toFixed(2).replace('.', ',')})`);
-      }
+      const expected = await this.cash.expectedCash(dto.sessionId);
+      if (preview.totalCents > toCents(expected)) throw notEnoughCash(expected);
       refundMethodName = 'Dinheiro';
     } else if (dto.refundMethod === RefundMethod.ORIGINAL) {
       const original = sale.payments.filter((p) => !NOT_MONEY.includes(p.methodKind));
@@ -201,8 +191,32 @@ export class ReturnsService {
     }
 
     const note = `Devolução da venda nº ${sale.number}`;
-    const created = await this.prisma.$transaction(
-      async (tx) => {
+    let result: { row: ReturnRow; created: boolean };
+    try {
+      // Ordem das travas: caixa → venda → vale/parcelas → produtos (ver common/prisma/locks.ts).
+      result = await transactionWithRetry(this.prisma, async (tx) => {
+        if (dto.sessionId) {
+          // Devolução em dinheiro trava o caixa de forma exclusiva: a conta da gaveta não muda no meio.
+          const mode = dto.refundMethod === RefundMethod.CASH ? 'exclusive' : 'share';
+          if ((await lockCashSession(tx, dto.sessionId, mode)) !== CashSessionStatus.OPEN) {
+            throw new AppException(HttpStatus.CONFLICT, 'Este caixa já foi fechado', ErrorCode.CASH_CLOSED);
+          }
+        }
+        // Com a venda travada, outra devolução ou um cancelamento da mesma venda esperam esta terminar.
+        const saleStatus = await lockSale(tx, sale.id);
+        // Clique duplo: a mesma devolução foi gravada enquanto esta esperava a trava.
+        const already = await tx.saleReturn.findUnique({ where: { id: dto.id }, include: returnInclude });
+        if (already) return { row: already, created: false };
+        if (saleStatus !== SaleStatus.COMPLETED) throw badRequest('Venda cancelada não pode ter devolução');
+
+        // Refaz a conta com o que já foi devolvido até agora (inclusive por quem terminou enquanto esta esperava).
+        const current = await tx.sale.findUniqueOrThrow({ where: { id: sale.id }, include: saleForReturn });
+        const { lines, totalCents } = this.planReturn(current, dto);
+        if (dto.refundMethod === RefundMethod.CASH) {
+          const expected = await this.cash.expectedCash(dto.sessionId!, tx);
+          if (totalCents > toCents(expected)) throw notEnoughCash(expected);
+        }
+
         const saleReturn = await tx.saleReturn.create({
           data: {
             id: dto.id,
@@ -216,55 +230,21 @@ export class ReturnsService {
             refundMethodName,
             total: fromCents(totalCents),
             items: {
-              create: lines.map(({ line, item, cents }) => ({
-                saleItemId: item.id,
-                productId: item.productId,
-                productName: item.productName,
-                unit: item.unit,
-                quantity: line.quantity,
-                amount: fromCents(cents),
-                unitCost: item.unitCost,
-                restock: line.restock,
-              })),
+              createMany: {
+                data: lines.map(({ line, item, cents }) => ({
+                  saleItemId: item.id,
+                  productId: item.productId,
+                  productName: item.productName,
+                  unit: item.unit,
+                  quantity: line.quantity,
+                  amount: fromCents(cents),
+                  unitCost: item.unitCost,
+                  restock: line.restock,
+                })),
+              },
             },
           },
         });
-
-        for (const [index, { line, item }] of lines.entries()) {
-          const options = { allowNegative: true, coverageDays: settings.orderCoverageDays, allowTrashed: true };
-          for (const [k, part] of expandKit(item, line.quantity).entries()) {
-            const suffix = part.kit ? `:${k}` : '';
-            await this.stock.registerInTransaction(
-              tx,
-              {
-                id: deterministicUuid(`return:${dto.id}:${index}${suffix}`),
-                productId: part.productId,
-                type: MovementType.IN_SALE_RETURN,
-                quantity: part.quantity,
-                note: `${note} (devolução nº ${saleReturn.number})${part.kit ? ` · kit ${item.productName}` : ''}`,
-                source: MovementSource.PDV,
-                userId: user.id,
-              },
-              options,
-            );
-            // Produto avariado: entra e sai como perda (fica registrado no histórico e nos relatórios).
-            if (!line.restock) {
-              await this.stock.registerInTransaction(
-                tx,
-                {
-                  id: deterministicUuid(`return-loss:${dto.id}:${index}${suffix}`),
-                  productId: part.productId,
-                  type: MovementType.OUT_LOSS,
-                  quantity: part.quantity,
-                  note: `Avaria na devolução nº ${saleReturn.number}`,
-                  source: MovementSource.PDV,
-                  userId: user.id,
-                },
-                options,
-              );
-            }
-          }
-        }
 
         if (dto.refundMethod === RefundMethod.STORE_CREDIT) {
           const credit = await this.credits.issue(tx, {
@@ -278,12 +258,45 @@ export class ReturnsService {
         } else if (dto.refundMethod === RefundMethod.ACCOUNT) {
           await this.receivables.reduceForReturn(tx, sale.id, totalCents);
         }
-        return tx.saleReturn.findUniqueOrThrow({ where: { id: saleReturn.id }, include: returnInclude });
-      },
-      { timeout: 30_000 },
-    );
 
-    const view = toReturnView(created);
+        const movements = lines.flatMap(({ line, item }, index) =>
+          expandKit(item, line.quantity).flatMap((part, k) => {
+            const suffix = part.kit ? `:${k}` : '';
+            const base = { productId: part.productId, quantity: part.quantity, source: MovementSource.PDV, userId: user.id };
+            const entry = {
+              ...base,
+              id: deterministicUuid(`return:${dto.id}:${index}${suffix}`),
+              type: MovementType.IN_SALE_RETURN,
+              note: `${note} (devolução nº ${saleReturn.number})${part.kit ? ` · kit ${item.productName}` : ''}`,
+            };
+            // Produto avariado: entra e sai como perda (fica registrado no histórico e nos relatórios).
+            const loss = {
+              ...base,
+              id: deterministicUuid(`return-loss:${dto.id}:${index}${suffix}`),
+              type: MovementType.OUT_LOSS,
+              note: `Avaria na devolução nº ${saleReturn.number}`,
+            };
+            return line.restock ? [entry] : [entry, loss];
+          }),
+        );
+        await this.stock.registerManyInTransaction(tx, movements, {
+          allowNegative: true,
+          coverageDays: settings.orderCoverageDays,
+          allowTrashed: true,
+        });
+        return { row: await tx.saleReturn.findUniqueOrThrow({ where: { id: saleReturn.id }, include: returnInclude }), created: true };
+      });
+    } catch (error) {
+      // A mesma devolução chegou duas vezes ao mesmo tempo: devolve a que foi gravada.
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        const duplicate = await this.prisma.saleReturn.findUnique({ where: { id: dto.id }, include: returnInclude });
+        if (duplicate) return toReturnView(duplicate);
+      }
+      throw error;
+    }
+    if (!result.created) return toReturnView(result.row);
+
+    const view = toReturnView(result.row);
     await this.audit.log({
       userId: user.id,
       action: 'sale.return',
@@ -321,6 +334,24 @@ export class ReturnsService {
       this.prisma.saleReturn.count({ where }),
     ]);
     return { items: rows.map(toReturnView), total, page: query.page, pageSize: query.pageSize };
+  }
+
+  /** Quanto cada item devolvido vale e o total, conferindo o que ainda pode ser devolvido da venda. */
+  private planReturn(sale: SaleForReturn, dto: CreateReturnDto) {
+    const states = this.itemStates(sale);
+    const lines = dto.items.map((line) => {
+      const found = states.find(({ item }) => item.id === line.saleItemId);
+      if (!found) throw badRequest('Item não pertence a esta venda');
+      try {
+        return { line, item: found.item, cents: refundForItem(found.state, line.quantity) };
+      } catch (error) {
+        if (error instanceof PostSaleError) throw badRequest(`${found.item.productName}: ${error.message}`);
+        throw error;
+      }
+    });
+    const totalCents = lines.reduce((sum, l) => sum + l.cents, 0);
+    if (totalCents <= 0) throw badRequest('Não há valor a devolver nesta seleção');
+    return { lines, totalCents };
   }
 
   /** Dias inteiros entre a data da venda e hoje (no calendário local). */

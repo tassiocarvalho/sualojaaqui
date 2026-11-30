@@ -5,6 +5,7 @@ import { Permission } from '../../common/auth/permissions';
 import { toNumber } from '../../common/decimal';
 import { AppException, badRequest, ErrorCode, notFound } from '../../common/errors';
 import { Paginated, toSkipTake } from '../../common/pagination';
+import { lockCashSession, lockCustomer, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { addDays, dateOnly, isoDate, todayIso } from '../finance/dates';
@@ -98,22 +99,21 @@ export class ReceivablesService {
   ) {}
 
   /** Situação do fiado do cliente: limite, em aberto, vencido e disponível. */
-  async creditInfo(customerId: string) {
-    const customer = await this.prisma.customer.findUnique({ where: { id: customerId } });
+  async creditInfo(customerId: string, db: Tx = this.prisma) {
+    const customer = await db.customer.findUnique({ where: { id: customerId } });
     if (!customer) throw notFound('Cliente');
     const today = dateOnly(todayIso());
-    const [open, credits] = await Promise.all([
-      this.prisma.receivable.findMany({
-        where: { customerId, status: ReceivableStatus.OPEN },
-        include: receivableInclude,
-        orderBy: [{ dueDate: 'asc' }, { createdAt: 'asc' }, { installment: 'asc' }],
-      }),
-      this.prisma.storeCredit.aggregate({
-        where: { customerId, canceledAt: null, balance: { gt: 0 }, OR: [{ expiresAt: null }, { expiresAt: { gte: today } }] },
-        _sum: { balance: true },
-        _count: { _all: true },
-      }),
-    ]);
+    // Em sequência: dentro de uma transação as consultas usam a mesma conexão de qualquer forma.
+    const open = await db.receivable.findMany({
+      where: { customerId, status: ReceivableStatus.OPEN },
+      include: receivableInclude,
+      orderBy: [{ dueDate: 'asc' }, { createdAt: 'asc' }, { installment: 'asc' }],
+    });
+    const credits = await db.storeCredit.aggregate({
+      where: { customerId, canceledAt: null, balance: { gt: 0 }, OR: [{ expiresAt: null }, { expiresAt: { gte: today } }] },
+      _sum: { balance: true },
+      _count: { _all: true },
+    });
     const openCents = openBalance(open);
     const overdue = open.filter((r) => r.dueDate < today);
     const limitCents = toCents(toNumber(customer.creditLimit));
@@ -134,10 +134,18 @@ export class ReceivablesService {
    * Confere se a venda no fiado cabe no limite e se o cliente não tem parcela vencida.
    * Fora da regra, o gerente libera com o PIN (ou o próprio gerente vende). Devolve quem autorizou.
    * Venda offline já aconteceu no balcão: não é barrada.
+   * Chamada dentro da transação da venda, com o cliente já travado (`db` = tx), para que duas
+   * vendas simultâneas no fiado do mesmo cliente não passem juntas pelo limite.
    */
-  async assertCredit(customerId: string, amount: number, context: { user: AuthUser; token?: string; saleId: string; offline: boolean }) {
+  async assertCredit(
+    customerId: string,
+    amount: number,
+    context: { user: AuthUser; token?: string; saleId: string; offline: boolean },
+    db: Tx = this.prisma,
+  ) {
     if (context.offline) return null;
-    const [info, settings] = await Promise.all([this.creditInfo(customerId), this.settings.get()]);
+    const settings = await this.settings.get();
+    const info = await this.creditInfo(customerId, db);
     const money = (value: number) => `R$ ${value.toFixed(2).replace('.', ',')}`;
     let reason: string | null = null;
     if (info.limit <= 0) reason = 'cliente sem limite de fiado liberado';
@@ -227,7 +235,46 @@ export class ReceivablesService {
     if (receivedCents < amountCents) throw badRequest('O valor entregue é menor que o valor a receber');
     if (receivedCents > amountCents && !method.allowsChange) throw badRequest('Troco só pode ser dado em dinheiro');
 
-    const receipt = await this.prisma.$transaction(async (tx) => {
+    let receipt: ReceiptRow;
+    try {
+      receipt = await this.receiveInTransaction(dto, user, session.id, method, amountCents, receivedCents);
+    } catch (error) {
+      // O mesmo recebimento enviado duas vezes ao mesmo tempo (clique duplo): devolve o que foi gravado.
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        const duplicate = await this.prisma.customerReceipt.findUnique({ where: { id: dto.id }, include: receiptInclude });
+        if (duplicate) return toReceiptView(duplicate);
+      }
+      throw error;
+    }
+
+    const info = await this.creditInfo(dto.customerId);
+    await this.audit.log({
+      userId: user.id,
+      action: 'credit.receive',
+      entity: 'customer',
+      entityId: dto.customerId,
+      details: { number: receipt.number, amount: fromCents(amountCents), method: method.name, balanceAfter: info.open },
+      ip,
+    });
+    return toReceiptView(receipt, info.open);
+  }
+
+  private receiveInTransaction(
+    dto: CreateReceiptDto,
+    user: AuthUser,
+    sessionId: string,
+    method: { id: string; name: string; kind: PaymentKind },
+    amountCents: number,
+    receivedCents: number,
+  ) {
+    // Ordem das travas: caixa → cliente → parcelas (ver common/prisma/locks.ts).
+    return transactionWithRetry(this.prisma, async (tx) => {
+      // O fechamento do caixa espera este recebimento (ou ele encontra o caixa já fechado).
+      if ((await lockCashSession(tx, sessionId, 'share')) !== CashSessionStatus.OPEN) {
+        throw new AppException(HttpStatus.CONFLICT, 'Este caixa já foi fechado', ErrorCode.CASH_CLOSED);
+      }
+      // Dois recebimentos do mesmo cliente ao mesmo tempo passam um de cada vez, sem erro para o operador.
+      if (!(await lockCustomer(tx, dto.customerId))) throw notFound('Cliente');
       const open = await tx.receivable.findMany({
         where: { customerId: dto.customerId, status: ReceivableStatus.OPEN },
         orderBy: [{ dueDate: 'asc' }, { createdAt: 'asc' }, { installment: 'asc' }],
@@ -246,7 +293,7 @@ export class ReceivablesService {
         data: {
           id: dto.id,
           customerId: dto.customerId,
-          sessionId: session.id,
+          sessionId,
           userId: user.id,
           paymentMethodId: method.id,
           methodName: method.name,
@@ -270,17 +317,6 @@ export class ReceivablesService {
       }
       return tx.customerReceipt.findUniqueOrThrow({ where: { id: created.id }, include: receiptInclude });
     });
-
-    const info = await this.creditInfo(dto.customerId);
-    await this.audit.log({
-      userId: user.id,
-      action: 'credit.receive',
-      entity: 'customer',
-      entityId: dto.customerId,
-      details: { number: receipt.number, amount: fromCents(amountCents), method: method.name, balanceAfter: info.open },
-      ip,
-    });
-    return toReceiptView(receipt, info.open);
   }
 
   async findReceipt(id: string) {
@@ -354,10 +390,12 @@ export class ReceivablesService {
     if (!row) throw notFound('Conta a receber');
     if (row.status !== ReceivableStatus.OPEN) throw badRequest('Esta parcela não está em aberto');
     const paid = toNumber(row.paidAmount);
-    await this.prisma.receivable.update({
-      where: { id },
+    // Trava otimista: se um recebimento mexeu na parcela entre a leitura e aqui, nada é alterado.
+    const { count } = await this.prisma.receivable.updateMany({
+      where: { id, status: ReceivableStatus.OPEN, paidAmount: row.paidAmount, amount: row.amount },
       data: paid > 0 ? { amount: paid, status: ReceivableStatus.PAID, paidAt: new Date() } : { status: ReceivableStatus.CANCELED, canceledAt: new Date() },
     });
+    if (count === 0) throw badRequest('Esta parcela mudou enquanto você cancelava (recebimento ou devolução). Confira e tente de novo.');
     await this.audit.log({
       userId: user.id,
       action: 'credit.cancel',

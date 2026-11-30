@@ -32,7 +32,8 @@ export async function startApp(): Promise<TestContext> {
   rmSync(process.env.AUDIT_ANCHOR_FILE!, { force: true });
 
   const { createApp } = await import('../../src/app.setup');
-  const app = await createApp({ logger: false });
+  // TEST_API_LOG=1 mostra os erros da API (útil para investigar um 500).
+  const app = await createApp({ logger: process.env.TEST_API_LOG ? ['error', 'warn'] : false });
   await app.listen(0, '127.0.0.1');
   const { port } = app.getHttpServer().address() as { port: number };
 

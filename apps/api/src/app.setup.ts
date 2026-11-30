@@ -1,4 +1,4 @@
-import { ValidationPipe } from '@nestjs/common';
+import { type LogLevel, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import cookieParser from 'cookie-parser';
@@ -26,7 +26,7 @@ function requireAjaxHeader(req: Request, res: Response, next: NextFunction) {
  * Cria a aplicação com todos os middlewares de segurança e validação.
  * Usado pelo servidor (main.ts) e pelos testes de integração: os testes exercitam a mesma configuração.
  */
-export async function createApp(options: { logger?: false } = {}) {
+export async function createApp(options: { logger?: false | LogLevel[] } = {}) {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, { bodyParser: false, ...options });
 
   app.disable('x-powered-by');

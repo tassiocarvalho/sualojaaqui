@@ -3,6 +3,7 @@ import { MovementSource, MovementType, Prisma, PurchaseRequestStatus } from '@pr
 import { toNumber } from '../../common/decimal';
 import { AppException, badRequest, ErrorCode, notFound } from '../../common/errors';
 import { Paginated, toSkipTake } from '../../common/pagination';
+import { compareIds } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { needsReorder, suggestOrderQuantity } from '../products/domain/replenishment';
 import { productInclude, toProductView } from '../products/product.view';
@@ -23,6 +24,22 @@ export interface RegisterMovementCommand {
 type Tx = Prisma.TransactionClient;
 
 const OPEN_REQUEST_STATUSES = [PurchaseRequestStatus.PENDING, PurchaseRequestStatus.ORDERED];
+const AUTO_REQUEST_NOTE = 'Gerada automaticamente: estoque atingiu o ponto de pedido';
+
+/** O que a baixa em lote precisa do produto depois de atualizar o saldo. */
+const balanceSelect = {
+  id: true,
+  currentStock: true,
+  replenishmentEnabled: true,
+  minimumStock: true,
+  safetyStock: true,
+  reorderPoint: true,
+  avgDailyConsumption: true,
+  maxDailyConsumption: true,
+  leadTimeDays: true,
+} satisfies Prisma.ProductSelect;
+
+type BalanceRow = Prisma.ProductGetPayload<{ select: typeof balanceSelect }>;
 
 const movementInclude = {
   product: { select: { id: true, name: true, sku: true, unit: true } },
@@ -104,6 +121,50 @@ export class StockService {
     return { movement: toMovementView(movement), product: view, purchaseRequestCreated, duplicated: false };
   }
 
+  /**
+   * Várias movimentações numa transação já aberta (venda, cancelamento, devolução), com as mesmas
+   * regras e a mesma idempotência pelo id do `registerInTransaction`, mas com poucas idas ao banco:
+   *  - uma consulta para descobrir as já gravadas (reenvio);
+   *  - um UPDATE … RETURNING por linha, em ordem crescente de produto: duas vendas com os mesmos
+   *    itens em ordens diferentes travam as linhas na mesma sequência e nunca entram em deadlock;
+   *  - um único INSERT das movimentações e, se preciso, um das solicitações de pedido.
+   */
+  async registerManyInTransaction(
+    tx: Tx,
+    commands: (RegisterMovementCommand & { id: string })[],
+    options: { allowNegative: boolean; coverageDays: number; allowTrashed?: boolean },
+  ) {
+    if (!commands.length) return { registered: 0 };
+    const already = await tx.stockMovement.findMany({ where: { id: { in: commands.map((c) => c.id) } }, select: { id: true } });
+    const done = new Set(already.map((m) => m.id));
+    // sort é estável: linhas do mesmo produto mantêm a ordem original.
+    const pending = commands.filter((c) => !done.has(c.id)).sort((a, b) => compareIds(a.productId, b.productId));
+    if (!pending.length) return { registered: 0 };
+
+    const now = new Date();
+    const movements: Prisma.StockMovementCreateManyInput[] = [];
+    const afterExit = new Map<string, BalanceRow>();
+    for (const command of pending) {
+      const entry = isEntry(command.type);
+      const row = await this.updateBalance(tx, command, entry, options.allowNegative, options.allowTrashed ?? false);
+      movements.push({
+        id: command.id,
+        productId: command.productId,
+        type: command.type,
+        quantity: command.quantity,
+        balanceAfter: row.currentStock,
+        note: command.note,
+        source: command.source ?? MovementSource.APP,
+        userId: command.userId,
+        occurredAt: command.occurredAt ?? now,
+      });
+      if (!entry) afterExit.set(row.id, row);
+    }
+    await tx.stockMovement.createMany({ data: movements });
+    await this.createPurchaseRequestsIfNeeded(tx, [...afterExit.values()], options.coverageDays);
+    return { registered: movements.length };
+  }
+
   async list(query: ListMovementsQueryDto): Promise<Paginated<ReturnType<typeof toMovementView>>> {
     const typeFilter = query.type
       ? { type: query.type }
@@ -154,6 +215,78 @@ export class StockService {
     );
   }
 
+  /** Atualiza o saldo numa única ida ao banco (UPDATE … RETURNING) e já devolve o que a reposição precisa. */
+  private async updateBalance(
+    tx: Tx,
+    { productId, quantity }: RegisterMovementCommand,
+    entry: boolean,
+    allowNegative: boolean,
+    allowTrashed: boolean,
+  ): Promise<BalanceRow> {
+    const guard = entry || allowNegative ? {} : { currentStock: { gte: quantity } };
+    const notTrashed = allowTrashed ? {} : { deletedAt: null };
+    try {
+      return await tx.product.update({
+        where: { id: productId, isKit: false, ...notTrashed, ...guard },
+        data: { currentStock: entry ? { increment: quantity } : { decrement: quantity } },
+        select: balanceSelect,
+      });
+    } catch (error) {
+      // P2025 = nenhuma linha atendeu ao filtro (não é erro de SQL: a transação continua válida).
+      if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025')) throw error;
+    }
+    const product = await tx.product.findFirst({ where: { id: productId, ...notTrashed }, select: { name: true, isKit: true, currentStock: true } });
+    if (!product) throw notFound('Produto');
+    if (product.isKit) throw badRequest(`"${product.name}" é um kit: o estoque é o dos itens que o compõem`);
+    throw new AppException(
+      HttpStatus.CONFLICT,
+      `Estoque insuficiente: saldo atual de "${product.name}" é ${toNumber(product.currentStock)}`,
+      ErrorCode.INSUFFICIENT_STOCK,
+    );
+  }
+
+  /**
+   * Solicitações automáticas dos itens que atingiram o ponto de pedido e ainda não têm uma em aberto.
+   * As linhas desses produtos já estão travadas por esta transação: outra venda simultânea só
+   * consulta depois que esta terminar, e não abre uma segunda solicitação.
+   */
+  private async createPurchaseRequestsIfNeeded(tx: Tx, rows: BalanceRow[], coverageDays: number) {
+    const due = rows.filter(
+      (row) =>
+        row.replenishmentEnabled &&
+        needsReorder(toNumber(row.currentStock), {
+          minimumStock: toNumber(row.minimumStock),
+          safetyStock: toNumber(row.safetyStock),
+          reorderPoint: toNumber(row.reorderPoint),
+        }),
+    );
+    if (!due.length) return;
+    const open = await tx.purchaseRequest.findMany({
+      where: { productId: { in: due.map((row) => row.id) }, status: { in: OPEN_REQUEST_STATUSES } },
+      select: { productId: true },
+    });
+    const hasOpen = new Set(open.map((r) => r.productId));
+    const create = due.filter((row) => !hasOpen.has(row.id));
+    if (!create.length) return;
+    await tx.purchaseRequest.createMany({
+      data: create.map((row) => {
+        const stock = toNumber(row.currentStock);
+        const profile = {
+          avgDailyConsumption: toNumber(row.avgDailyConsumption),
+          maxDailyConsumption: toNumber(row.maxDailyConsumption),
+          leadTimeDays: row.leadTimeDays,
+        };
+        return {
+          productId: row.id,
+          suggestedQuantity: suggestOrderQuantity(stock, profile, coverageDays),
+          stockAtRequest: stock,
+          reorderPoint: row.reorderPoint,
+          note: AUTO_REQUEST_NOTE,
+        };
+      }),
+    });
+  }
+
   /** Abre uma solicitação de pedido automática, se ainda não houver uma em aberto para o item. */
   private async createPurchaseRequestIfNeeded(
     tx: Tx,
@@ -173,7 +306,7 @@ export class StockService {
         suggestedQuantity: suggestOrderQuantity(product.currentStock, product, coverageDays),
         stockAtRequest: product.currentStock,
         reorderPoint: product.reorderPoint,
-        note: 'Gerada automaticamente: estoque atingiu o ponto de pedido',
+        note: AUTO_REQUEST_NOTE,
       },
     });
     return true;

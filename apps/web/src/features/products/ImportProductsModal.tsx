@@ -71,7 +71,12 @@ export function ImportProductsModal({ open, onClose }: { open: boolean; onClose:
     if (!file) return;
     setBusy(true);
     try {
-      const result = await http.post<ImportResult>('/products/import', { headers: file.headers, rows: file.rows, mode, createCategories, dryRun });
+      // Planilhas grandes: a API aceita até 2 min de gravação.
+      const result = await http.post<ImportResult>(
+        '/products/import',
+        { headers: file.headers, rows: file.rows, mode, createCategories, dryRun },
+        { timeoutMs: 180_000 },
+      );
       setPreview(result);
       if (result.applied) {
         toast.success(`Importação concluída: ${result.summary.create} cadastrado(s) e ${result.summary.update} atualizado(s)`);

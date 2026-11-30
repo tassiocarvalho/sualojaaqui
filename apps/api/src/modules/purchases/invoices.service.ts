@@ -7,6 +7,7 @@ import { AppException, badRequest, ErrorCode, notFound } from '../../common/erro
 import { deterministicUuid } from '../../common/ids';
 import { toJson } from '../../common/json';
 import { Paginated, toSkipTake } from '../../common/pagination';
+import { compareIds, lockProduct, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { SettingsService } from '../settings/settings.service';
@@ -287,7 +288,8 @@ export class InvoicesService {
     const note = [`Nota ${invoice.documentNumber ?? 's/ nº'}`, supplierName, `entrada nº ${invoice.number}`].filter(Boolean).join(' · ');
     const now = new Date();
 
-    await this.prisma.$transaction(
+    await transactionWithRetry(
+      this.prisma,
       async (tx) => {
         const { count } = await tx.purchaseInvoice.updateMany({
           where: { id, status: PurchaseInvoiceStatus.DRAFT },
@@ -295,8 +297,13 @@ export class InvoicesService {
         });
         if (count === 0) throw badRequest('Esta nota já foi lançada');
 
-        for (const [index, item] of invoice.items.entries()) {
-          const line = costed[index];
+        // Produtos em ordem crescente de id, como no caixa (ver common/prisma/locks.ts): sem deadlock com as vendas.
+        const lines = invoice.items
+          .map((item, index) => ({ item, line: costed[index] }))
+          .sort((a, b) => compareIds(a.item.productId!, b.item.productId!));
+        for (const { item, line } of lines) {
+          // Trava antes de ler: o custo médio usa o saldo de antes da entrada, e uma venda no meio mudaria a conta.
+          await lockProduct(tx, item.productId!);
           const before = await tx.product.findUniqueOrThrow({ where: { id: item.productId! } });
           await this.stock.registerInTransaction(
             tx,
@@ -359,7 +366,7 @@ export class InvoicesService {
           });
         }
       },
-      { timeout: 60_000 },
+      { maxWait: 10_000, timeout: 60_000 },
     );
 
     await this.log(user, ip, 'invoice.finalize', id, { number: invoice.number, total: fromCents(totalCents), items: invoice.items.length });

@@ -46,6 +46,9 @@ import { SessionSalesModal } from './components/SessionSalesModal';
 import { DiscountModal, QuantityModal, SwitchOperatorModal } from './components/SmallModals';
 import { calculateSale, fromCents, SaleRuleError, toCents, type PaymentLine } from './sale-math';
 
+/** Tempo máximo esperando a API gravar a venda antes de mandá-la para a fila offline. */
+const SALE_TIMEOUT_MS = 15_000;
+
 type ModalName =
   | 'payment'
   | 'quantity'
@@ -301,7 +304,9 @@ export function PosPage() {
     };
     const headers = cart.authorization ? { 'X-Supervisor-Token': cart.authorization.token } : undefined;
     try {
-      const result = await http.post<{ sale: Sale }>('/sales', payload, { headers });
+      // Sem resposta em 15 s, a venda vai para a fila offline: o cliente não fica esperando no balcão.
+      // Seguro mesmo se o servidor gravou: o id da venda é o mesmo e o reenvio não duplica.
+      const result = await http.post<{ sale: Sale }>('/sales', payload, { headers, timeoutMs: SALE_TIMEOUT_MS });
       completeSale(result.sale, false);
     } catch (error) {
       if (isNetworkError(error)) {

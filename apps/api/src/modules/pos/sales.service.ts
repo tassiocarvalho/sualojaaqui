@@ -8,6 +8,7 @@ import { isValidDocument } from '../../common/document';
 import { deterministicUuid } from '../../common/ids';
 import { toJson } from '../../common/json';
 import { Paginated, toSkipTake } from '../../common/pagination';
+import { compareIds, lockCashSession, lockCustomer, lockSale, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { SettingsService } from '../settings/settings.service';
@@ -20,6 +21,7 @@ import { StoreCreditsService } from './store-credits.service';
 import { SupervisorAuthorizationService } from './supervisor-authorization.service';
 
 const money = (value: number) => value.toFixed(2).replace('.', ',');
+const cashClosed = (message = 'Este caixa já foi fechado') => new AppException(HttpStatus.CONFLICT, message, ErrorCode.CASH_CLOSED);
 
 /** Itens de estoque de um item vendido: o próprio produto ou, no kit, os itens dele (composição da venda). */
 export function expandKit(item: { productId: string; quantity: Prisma.Decimal | number; kitComponents: Prisma.JsonValue | null }, quantity?: number) {
@@ -51,9 +53,7 @@ export class SalesService {
 
     const session = await this.prisma.cashSession.findUnique({ where: { id: dto.sessionId } });
     if (!session) throw notFound('Caixa');
-    if (session.status !== CashSessionStatus.OPEN) {
-      throw new AppException(HttpStatus.CONFLICT, 'Este caixa já foi fechado', ErrorCode.CASH_CLOSED);
-    }
+    if (session.status !== CashSessionStatus.OPEN) throw cashClosed();
 
     const productIds = [...new Set(dto.items.map((item) => item.productId))];
     const products = await this.prisma.product.findMany({
@@ -69,9 +69,6 @@ export class SalesService {
     const customer = await this.resolveCustomer(dto, payments, offline);
     await this.checkStoreCredits(payments, customer.id, offline);
     const onAccountCents = payments.filter((p) => p.method.kind === PaymentKind.ON_ACCOUNT).reduce((sum, p) => sum + Math.round(p.amount * 100), 0);
-    const creditAuthorizedById = onAccountCents
-      ? await this.receivables.assertCredit(customer.id!, fromCents(onAccountCents), { user, token, saleId: dto.id, offline })
-      : null;
 
     let totals: ReturnType<typeof calculateSale>;
     let settlement: ReturnType<typeof settlePayments>;
@@ -95,9 +92,25 @@ export class SalesService {
           })
         : null;
 
-    let sale;
+    let result;
     try {
-      sale = await this.prisma.$transaction(async (tx) => {
+      // Ordem das travas: caixa → cliente → vale → produtos (ver common/prisma/locks.ts).
+      result = await transactionWithRetry(this.prisma, async (tx) => {
+        // O fechamento do caixa espera esta venda terminar (ou ela encontra o caixa já fechado).
+        if ((await lockCashSession(tx, session.id, 'share')) !== CashSessionStatus.OPEN) throw cashClosed();
+
+        // Fiado: o limite é conferido com o cliente travado — duas vendas simultâneas não estouram o limite.
+        let creditAuthorizedById: string | null = null;
+        if (onAccountCents) {
+          await lockCustomer(tx, customer.id!);
+          creditAuthorizedById = await this.receivables.assertCredit(
+            customer.id!,
+            fromCents(onAccountCents),
+            { user, token, saleId: dto.id, offline },
+            tx,
+          );
+        }
+
         const created = await tx.sale.create({
           data: {
             id: dto.id,
@@ -119,45 +132,51 @@ export class SalesService {
             offline,
             occurredAt: dto.occurredAt,
             items: {
-              create: dto.items.map((item, index) => {
-                const product = byId.get(item.productId)!;
-                const calculated = totals.items[index];
-                const kit = product.isKit ? product.kitComponents : null;
-                return {
-                  position: index + 1,
-                  productId: product.id,
-                  productName: product.name,
-                  sku: product.sku,
-                  unit: product.unit,
-                  quantity: item.quantity,
-                  unitPrice: item.unitPrice,
-                  // Kit: custo = soma dos custos dos itens.
-                  unitCost: kit
-                    ? Math.round(kit.reduce((sum, c) => sum + toNumber(c.component.costPrice) * toNumber(c.quantity), 0) * 10_000) / 10_000
-                    : product.costPrice,
-                  kitComponents: kit ? toJson(kit.map((c) => ({ productId: c.componentId, quantity: toNumber(c.quantity) }))) : undefined,
-                  discountType: item.discount?.value ? item.discount.type : null,
-                  discountValue: item.discount?.value ? item.discount.value : null,
-                  discount: fromCents(calculated.discountCents),
-                  total: fromCents(calculated.totalCents),
-                };
-              }),
+              // createMany: um INSERT para todos os itens (em vez de um por item).
+              createMany: {
+                data: dto.items.map((item, index) => {
+                  const product = byId.get(item.productId)!;
+                  const calculated = totals.items[index];
+                  const kit = product.isKit ? product.kitComponents : null;
+                  return {
+                    position: index + 1,
+                    productId: product.id,
+                    productName: product.name,
+                    sku: product.sku,
+                    unit: product.unit,
+                    quantity: item.quantity,
+                    unitPrice: item.unitPrice,
+                    // Kit: custo = soma dos custos dos itens.
+                    unitCost: kit
+                      ? Math.round(kit.reduce((sum, c) => sum + toNumber(c.component.costPrice) * toNumber(c.quantity), 0) * 10_000) / 10_000
+                      : product.costPrice,
+                    kitComponents: kit ? toJson(kit.map((c) => ({ productId: c.componentId, quantity: toNumber(c.quantity) }))) : undefined,
+                    discountType: item.discount?.value ? item.discount.type : null,
+                    discountValue: item.discount?.value ? item.discount.value : null,
+                    discount: fromCents(calculated.discountCents),
+                    total: fromCents(calculated.totalCents),
+                  };
+                }),
+              },
             },
             payments: {
-              create: payments.map((p) => ({
-                paymentMethodId: p.method.id,
-                methodName: p.method.name,
-                methodKind: p.method.kind,
-                amount: p.amount,
-                storeCreditId: p.method.kind === PaymentKind.STORE_CREDIT ? p.storeCreditId : null,
-                installments: p.method.kind === PaymentKind.ON_ACCOUNT ? (p.installments ?? 1) : null,
-              })),
+              createMany: {
+                data: payments.map((p) => ({
+                  paymentMethodId: p.method.id,
+                  methodName: p.method.name,
+                  methodKind: p.method.kind,
+                  amount: p.amount,
+                  storeCreditId: p.method.kind === PaymentKind.STORE_CREDIT ? p.storeCreditId : null,
+                  installments: p.method.kind === PaymentKind.ON_ACCOUNT ? (p.installments ?? 1) : null,
+                })),
+              },
             },
           },
         });
 
-        // Vale-troca: desconta o saldo. Fiado: gera as parcelas a receber.
-        for (const p of payments.filter((p) => p.method.kind === PaymentKind.STORE_CREDIT)) {
+        // Vale-troca: desconta o saldo (vales em ordem de id, como as outras travas). Fiado: gera as parcelas a receber.
+        const creditPayments = payments.filter((p) => p.method.kind === PaymentKind.STORE_CREDIT).sort((a, b) => compareIds(a.storeCreditId!, b.storeCreditId!));
+        for (const p of creditPayments) {
           await this.credits.redeem(tx, { creditId: p.storeCreditId!, amount: p.amount, saleId: dto.id, userId: user.id, offline });
         }
         if (onAccountCents) {
@@ -173,9 +192,9 @@ export class SalesService {
 
         // Venda offline já aconteceu no balcão: nunca é barrada por saldo do sistema.
         const allowNegative = offline || !settings.pos.blockSaleWithoutStock;
-        for (const [index, item] of dto.items.entries()) {
+        const lines = dto.items.flatMap((item, index) => {
           const product = byId.get(item.productId)!;
-          const lines = product.isKit
+          return product.isKit
             ? product.kitComponents.map((c, k) => ({
                 id: deterministicUuid(`sale:${dto.id}:${index}:${k}`),
                 productId: c.componentId,
@@ -183,15 +202,13 @@ export class SalesService {
                 note: `Venda nº ${created.number} (kit ${product.name})`,
               }))
             : [{ id: deterministicUuid(`sale:${dto.id}:${index}`), productId: item.productId, quantity: item.quantity, note: `Venda nº ${created.number}` }];
-          for (const line of lines) {
-            await this.stock.registerInTransaction(
-              tx,
-              { ...line, type: MovementType.OUT_SALE, source: MovementSource.PDV, userId: user.id, occurredAt: dto.occurredAt },
-              { allowNegative, coverageDays: settings.orderCoverageDays, allowTrashed: offline },
-            );
-          }
-        }
-        return tx.sale.findUniqueOrThrow({ where: { id: created.id }, include: saleInclude });
+        });
+        await this.stock.registerManyInTransaction(
+          tx,
+          lines.map((line) => ({ ...line, type: MovementType.OUT_SALE, source: MovementSource.PDV, userId: user.id, occurredAt: dto.occurredAt })),
+          { allowNegative, coverageDays: settings.orderCoverageDays, allowTrashed: offline },
+        );
+        return { row: await tx.sale.findUniqueOrThrow({ where: { id: created.id }, include: saleInclude }), creditAuthorizedById };
       });
     } catch (error) {
       // A mesma venda chegou duas vezes ao mesmo tempo (reenvio offline): devolve a que foi gravada.
@@ -202,7 +219,8 @@ export class SalesService {
       throw error;
     }
 
-    const view = toSaleView(sale);
+    const view = toSaleView(result.row);
+    const { creditAuthorizedById } = result;
     await this.auditSale(view, dto, divergences, user, ip);
     if (creditAuthorizedById) {
       await this.audit.log({
@@ -223,51 +241,53 @@ export class SalesService {
       where: { id },
       include: { session: true, items: true, payments: true, _count: { select: { returns: true } } },
     });
+    // Conferências antecipadas (resposta rápida, antes de pedir o PIN); valem de verdade as feitas na transação.
     if (!sale) throw notFound('Venda');
     if (sale.status === SaleStatus.CANCELED) throw badRequest('Esta venda já foi cancelada');
     if (sale._count.returns > 0) throw badRequest('Esta venda já tem devolução: faça a devolução dos itens restantes em vez de cancelar');
-    if (sale.session.status !== CashSessionStatus.OPEN) {
-      throw new AppException(
-        HttpStatus.CONFLICT,
-        'O caixa desta venda já foi fechado: não é possível cancelar',
-        ErrorCode.CASH_CLOSED,
-      );
-    }
+    if (sale.session.status !== CashSessionStatus.OPEN) throw cashClosed('O caixa desta venda já foi fechado: não é possível cancelar');
 
     const authorizedById = await this.authorization.resolve(user, Permission.POS_CANCEL, token, {
       reason: 'Cancelar venda',
     });
     const settings = await this.settings.get();
 
-    const updated = await this.prisma.$transaction(async (tx) => {
-      const { count } = await tx.sale.updateMany({
-        where: { id, status: SaleStatus.COMPLETED },
+    // Ordem das travas: caixa → venda → parcelas/vale → produtos (ver common/prisma/locks.ts).
+    const updated = await transactionWithRetry(this.prisma, async (tx) => {
+      if ((await lockCashSession(tx, sale.sessionId, 'share')) !== CashSessionStatus.OPEN) {
+        throw cashClosed('O caixa desta venda já foi fechado: não é possível cancelar');
+      }
+      // Com a venda travada, uma devolução simultânea espera; a conferência é refeita aqui dentro.
+      if ((await lockSale(tx, id)) !== SaleStatus.COMPLETED) throw badRequest('Esta venda já foi cancelada');
+      if ((await tx.saleReturn.count({ where: { saleId: id } })) > 0) {
+        throw badRequest('Esta venda já tem devolução: faça a devolução dos itens restantes em vez de cancelar');
+      }
+      await tx.sale.update({
+        where: { id },
         data: { status: SaleStatus.CANCELED, canceledAt: new Date(), canceledById: user.id, cancelReason: dto.reason },
       });
-      if (count === 0) throw badRequest('Esta venda já foi cancelada');
 
       await this.receivables.cancelForSale(tx, id);
-      for (const p of sale.payments.filter((p) => p.storeCreditId)) {
+      const creditPayments = sale.payments.filter((p) => p.storeCreditId).sort((a, b) => compareIds(a.storeCreditId!, b.storeCreditId!));
+      for (const p of creditPayments) {
         await this.credits.reverse(tx, { creditId: p.storeCreditId!, amount: toNumber(p.amount), saleId: id, userId: user.id });
       }
 
-      for (const item of sale.items) {
-        for (const [k, line] of expandKit(item).entries()) {
-          await this.stock.registerInTransaction(
-            tx,
-            {
-              id: deterministicUuid(line.kit ? `sale-cancel:${id}:${item.position}:${k}` : `sale-cancel:${id}:${item.position}`),
-              productId: line.productId,
-              type: MovementType.IN_SALE_CANCEL,
-              quantity: line.quantity,
-              note: `Cancelamento da venda nº ${sale.number}${line.kit ? ` (kit ${item.productName})` : ''}`,
-              source: MovementSource.PDV,
-              userId: user.id,
-            },
-            { allowNegative: true, coverageDays: settings.orderCoverageDays, allowTrashed: true },
-          );
-        }
-      }
+      await this.stock.registerManyInTransaction(
+        tx,
+        sale.items.flatMap((item) =>
+          expandKit(item).map((line, k) => ({
+            id: deterministicUuid(line.kit ? `sale-cancel:${id}:${item.position}:${k}` : `sale-cancel:${id}:${item.position}`),
+            productId: line.productId,
+            type: MovementType.IN_SALE_CANCEL,
+            quantity: line.quantity,
+            note: `Cancelamento da venda nº ${sale.number}${line.kit ? ` (kit ${item.productName})` : ''}`,
+            source: MovementSource.PDV,
+            userId: user.id,
+          })),
+        ),
+        { allowNegative: true, coverageDays: settings.orderCoverageDays, allowTrashed: true },
+      );
       return tx.sale.findUniqueOrThrow({ where: { id }, include: saleInclude });
     });
 

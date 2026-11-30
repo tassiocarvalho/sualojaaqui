@@ -58,8 +58,9 @@ export function useInvoiceMutations() {
       mutationFn: ({ id, data }: { id: string; data: InvoiceInput }) => http.put<PurchaseInvoice>(`/purchase-invoices/${id}`, data),
       onSuccess,
     }),
-    importXml: useMutation({ mutationFn: (xml: string) => http.post<PurchaseInvoice>('/purchase-invoices/import-xml', { xml }), onSuccess }),
-    finalize: useMutation({ mutationFn: (id: string) => http.post<PurchaseInvoice>(`/purchase-invoices/${id}/finalize`), onSuccess }),
+    // Notas com muitos itens: a API aceita até 1 min de gravação.
+    importXml: useMutation({ mutationFn: (xml: string) => http.post<PurchaseInvoice>('/purchase-invoices/import-xml', { xml }, { timeoutMs: 90_000 }), onSuccess }),
+    finalize: useMutation({ mutationFn: (id: string) => http.post<PurchaseInvoice>(`/purchase-invoices/${id}/finalize`, {}, { timeoutMs: 90_000 }), onSuccess }),
     remove: useMutation({ mutationFn: (id: string) => http.delete(`/purchase-invoices/${id}`), onSuccess }),
   };
 }
