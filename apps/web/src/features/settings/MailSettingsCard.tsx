@@ -100,6 +100,11 @@ export function MailSettingsCard() {
           save.mutate(form);
         }}
       >
+        {data.passwordNeedsReset && (
+          <p role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+            A senha de e-mail gravada não pode ser lida nesta instalação. Digite e salve a senha do provedor para reativar a recuperação de conta.
+          </p>
+        )}
         {form.preset === 'gmail' && (
           <div className="rounded-lg bg-brand-50/70 p-3 text-xs leading-relaxed text-slate-600">
             <p className="mb-1 font-semibold text-slate-800">Como usar uma conta Gmail</p>

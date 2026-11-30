@@ -2,8 +2,9 @@ import type { INestApplication } from '@nestjs/common';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { ADMIN_PASSWORD, ApiClient, adminClient, newId, resetDatabase, seedProduct, startApp, TestContext } from './helpers';
+import { ADMIN_PASSWORD, ADMIN_PIN, ApiClient, adminClient, newId, resetDatabase, seedProduct, startApp, TestContext } from './helpers';
 
 /**
  * Backup e restauração de ponta a ponta, com o mesmo código do aplicativo desktop: o dia em que
@@ -22,6 +23,11 @@ let service: BackupService;
 let generateRecoveryKey: () => string;
 let BackupKeyError: new (...args: unknown[]) => Error;
 let BackupTamperedError: new (...args: unknown[]) => Error;
+// Módulos JavaScript do desktop (sem tipos), carregados no beforeAll.
+let backupModule: any;
+let cryptoModule: any;
+/** Backup feito no primeiro teste (o segundo o regrava no formato de uma versão anterior). */
+let saved: { file: string; key: string; before: Record<string, string[]> } | undefined;
 const dir = mkdtempSync(join(tmpdir(), 'sualojaaqui-test-backup-'));
 const apps: INestApplication[] = [];
 
@@ -64,8 +70,8 @@ beforeAll(async () => {
   ctx = await startApp();
   const url = new URL(process.env.DATABASE_URL!);
   url.search = ''; // o "?schema=public" é do Prisma; o driver pg não o entende
-  const backupModule = await load('backup.mjs');
-  const crypto = await load('backup-crypto.mjs');
+  backupModule = await load('backup.mjs');
+  const crypto = (cryptoModule = await load('backup-crypto.mjs'));
   service = backupModule.createBackupService({ connection: { connectionString: url.toString() }, log: () => {} });
   generateRecoveryKey = crypto.generateRecoveryKey;
   BackupKeyError = crypto.BackupKeyError;
@@ -89,6 +95,11 @@ describe('backup e restauração', () => {
     expect(opened.status).toBe(201);
     await sell(admin, opened.body.id, cashId, product.id, 2);
     const lastSale = await sell(admin, opened.body.id, cashId, product.id, 3);
+    // Pedido de 20 com entrega parcial de 10 e uma perda de estoque (histórico que a restauração tem de manter).
+    const request = await admin.post('/purchase-requests', { productId: product.id, quantity: 20 });
+    expect(request.status, JSON.stringify(request.body)).toBe(201);
+    const loss = await admin.request('POST', '/stock/exits', { productId: product.id, type: 'OUT_LOSS', quantity: 1 }, { headers: { 'x-operation-pin': ADMIN_PIN } });
+    expect(loss.status, JSON.stringify(loss.body)).toBe(201);
     const draft = await admin.post('/purchase-invoices', { items: [{ productId: product.id, quantity: 10, unitCost: 4, description: 'Café' }] });
     expect((await admin.post(`/purchase-invoices/${draft.body.id}/finalize`)).status).toBe(200);
     expect((await admin.patch('/settings', { orderCoverageDays: 12 })).status).toBe(200);
@@ -116,6 +127,7 @@ describe('backup e restauração', () => {
     const file = await service.backup(dir, key);
     const before = await snapshot();
     expect(before.sales).toHaveLength(2);
+    saved = { file, key, before };
 
     // 3. Computador novo: banco vazio (só as migrations) e sem a âncora da auditoria do computador antigo.
     await ctx.app.close();
@@ -159,10 +171,52 @@ describe('backup e restauração', () => {
     expect((await client.post(`/purchase-invoices/${nextDraft.body.id}/finalize`)).status).toBe(200);
 
     const stock = Number((await ctx.prisma.product.findUniqueOrThrow({ where: { id: product.id } })).currentStock);
-    expect(stock).toBe(40 - 2 - 3 + 10 - 1 + 1);
+    expect(stock).toBe(40 - 2 - 3 - 1 + 10 - 1 + 1); // vendas, perda, nota, venda nova, nota nova
 
     // A cadeia da auditoria restaurada continua íntegra, com os registros novos encadeados nela.
     const integrity = await client.get('/audit/integrity');
     expect(integrity.body, JSON.stringify(integrity.body)).toMatchObject({ ok: true, problemCount: 0 });
+  });
+
+  it('backup de uma versão anterior (sem as colunas novas) volta com o histórico reconstruído', async () => {
+    expect(saved, 'depende do backup do teste anterior').toBeDefined();
+    const { file, key, before } = saved!;
+    // O mesmo backup, como uma versão anterior o gravaria: sem as colunas criadas depois.
+    const payload = backupModule.readBackup(file, key) as { tables: Record<string, Record<string, unknown>[]> };
+    const dropped: Record<string, string[]> = {
+      purchase_requests: ['receivedQuantity'],
+      sale_payments: ['feePercent', 'settlementDays'],
+      customer_receipts: ['feePercent', 'settlementDays'],
+      stock_movements: ['unitCost'],
+    };
+    for (const [table, columns] of Object.entries(dropped)) {
+      for (const row of payload.tables[table] ?? []) for (const column of columns) delete row[column];
+    }
+    const oldFile = join(dir, 'versao-anterior.vlbak');
+    writeFileSync(oldFile, cryptoModule.encryptBackup(gzipSync(JSON.stringify(payload)), key));
+
+    await service.restore(oldFile, key);
+
+    // Entrega parcial (10 de 20), taxa e prazo de cada pagamento e custo da perda: iguais ao original.
+    const request = await ctx.prisma.purchaseRequest.findFirstOrThrow({ where: { product: { sku: 'CAF500' } } });
+    expect(Number(request.receivedQuantity)).toBe(10);
+    expect(await ctx.prisma.salePayment.count({ where: { feePercent: null } })).toBe(0);
+    expect(await ctx.prisma.stockMovement.count({ where: { type: 'OUT_LOSS', unitCost: null } })).toBe(0);
+    // O custo de uma perda antiga não existe no arquivo de uma versão anterior: como na migration que atualiza
+    // a loja, vale o custo do produto na restauração (aqui a perda foi a 5,00 e a nota depois mudou o custo médio).
+    const product = await ctx.prisma.product.findUniqueOrThrow({ where: { sku: 'CAF500' } });
+    const lossCosts = await ctx.prisma.stockMovement.findMany({ where: { type: 'OUT_LOSS' }, select: { unitCost: true } });
+    expect(lossCosts.map((m) => Number(m.unitCost))).toEqual([Number(product.costPrice)]);
+    const withoutLossCost = (rows: string[]) => rows.map((row) => row.replace(/,"unitCost":[^,}]+/, '')).sort();
+    before.stock_movements = withoutLossCost(before.stock_movements);
+    const after = await snapshot();
+    after.stock_movements = withoutLossCost(after.stock_movements);
+    const differing = Object.keys(before).filter((table) => JSON.stringify(after[table]) !== JSON.stringify(before[table]));
+    const detail = differing.map((table) => ({
+      table,
+      before: before[table].filter((row) => !after[table].includes(row)).slice(0, 2),
+      after: after[table].filter((row) => !before[table].includes(row)).slice(0, 2),
+    }));
+    expect(differing, JSON.stringify(detail)).toEqual([]);
   });
 });

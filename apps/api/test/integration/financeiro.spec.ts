@@ -73,8 +73,15 @@ beforeAll(async () => {
   expect((await admin.post(`/payables/${paid}/pay`, { paidAt: today, paidAmount: 120, paymentMethodName: 'PIX' })).status).toBe(200);
   await payable(80, day(-2));
 
-  flow = (await admin.get(`/finance/cash-flow?from=${day(-10)}&to=${day(30)}`)).body;
-  result = (await admin.get(`/finance/result?from=${day(-10)}&to=${today}`)).body;
+  // Alterações feitas depois dos lançamentos não reescrevem o custo da perda nem as taxas e os prazos históricos.
+  await set('CREDIT_CARD', 9, 1);
+  await ctx.prisma.product.update({ where: { id: b.id }, data: { costPrice: 42 } });
+  const flowResponse = await admin.get(`/finance/cash-flow?from=${day(-10)}&to=${day(30)}`);
+  const resultResponse = await admin.get(`/finance/result?from=${day(-10)}&to=${today}`);
+  expect(flowResponse.status, JSON.stringify(flowResponse.body)).toBe(200);
+  expect(resultResponse.status, JSON.stringify(resultResponse.body)).toBe(200);
+  flow = flowResponse.body;
+  result = resultResponse.body;
 }, 120_000);
 afterAll(() => ctx?.close());
 
@@ -116,7 +123,15 @@ describe('fluxo de caixa', () => {
     expect(category(inflow, 'Fiado a receber')).toMatchObject({ projected: 15 }); // vence em 20 dias
     const outflow = flow.categories.out;
     expect(category(outflow, 'Devoluções a clientes')).toMatchObject({ realized: 10 });
-    expect(category(outflow, 'Aluguel')).toMatchObject({ realized: 620 }); // 120 paga hoje + 500 que vence hoje
+    expect(category(outflow, 'Aluguel')).toMatchObject({ realized: 120, projected: 500 });
     expect(flow.days.find((d: { date: string }) => d.date === day(30))).toMatchObject({ inProjected: 36.19 });
+  });
+
+  it('período que começa depois da venda ainda recebe o cartão pelo prazo gravado nela', async () => {
+    // A venda no crédito de hoje cai em 30 dias, mas o cartão passou a ter prazo de 1 dia depois dela:
+    // a consulta precisa voltar o suficiente para achar a venda pelo prazo que valia quando foi feita.
+    const later = (await admin.get(`/finance/cash-flow?from=${day(5)}&to=${day(40)}`)).body;
+    expect(category(later.categories.in, 'Vendas · Cartão de crédito')).toMatchObject({ projected: 36.19 });
+    expect(later.days.find((d: { date: string }) => d.date === day(30))).toMatchObject({ inProjected: 36.19 });
   });
 });

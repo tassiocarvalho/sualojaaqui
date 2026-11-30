@@ -1,5 +1,5 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { MovementSource, MovementType, Prisma, PurchaseInvoiceStatus, PurchaseRequestStatus } from '@prisma/client';
+import { MovementSource, MovementType, Prisma, PurchaseInvoiceStatus } from '@prisma/client';
 import { AuthUser } from '../../common/auth/auth-user';
 import { toNumber } from '../../common/decimal';
 import { isValidDocument, onlyDigits } from '../../common/document';
@@ -257,7 +257,7 @@ export class InvoicesService {
     // Conferência rápida antes de abrir a transação: o erro mais comum volta sem travar nada.
     const draft = await this.prisma.purchaseInvoice.findUnique({ where: { id }, include: invoiceInclude });
     if (!draft) throw notFound('Nota de entrada');
-    if (draft.status !== PurchaseInvoiceStatus.DRAFT) throw badRequest('Esta nota já foi lançada');
+    if (draft.status === PurchaseInvoiceStatus.FINALIZED) return toInvoiceView(draft);
     this.planFinalize(draft);
 
     const settings = await this.settings.get();
@@ -268,7 +268,7 @@ export class InvoicesService {
       async (tx) => {
         const status = await lockInvoice(tx, id);
         if (!status) throw notFound('Nota de entrada');
-        if (status !== PurchaseInvoiceStatus.DRAFT) throw badRequest('Esta nota já foi lançada');
+        if (status === PurchaseInvoiceStatus.FINALIZED) return null;
         // Relida com a trava: entram exatamente os itens gravados (o rascunho pode ter sido salvo agora há pouco).
         const invoice = await tx.purchaseInvoice.findUniqueOrThrow({ where: { id }, include: invoiceInclude });
         const { costed, totalCents, installments } = this.planFinalize(invoice);
@@ -284,6 +284,7 @@ export class InvoicesService {
         const lines = invoice.items
           .map((item, index) => ({ item, line: costed[index] }))
           .sort((a, b) => compareIds(a.item.productId!, b.item.productId!));
+        const received = new Map<string, Prisma.Decimal>();
         for (const { item, line } of lines) {
           // Trava antes de ler: o custo médio usa o saldo de antes da entrada, e uma venda no meio mudaria a conta.
           await lockProduct(tx, item.productId!);
@@ -302,6 +303,7 @@ export class InvoicesService {
             },
             { allowNegative: true, coverageDays: settings.orderCoverageDays },
           );
+          received.set(item.productId!, (received.get(item.productId!) ?? new Prisma.Decimal(0)).add(line.stockQuantity));
           await tx.product.update({
             where: { id: item.productId! },
             data: {
@@ -319,7 +321,7 @@ export class InvoicesService {
           }
         }
 
-        await this.closeFulfilledRequests(tx, [...new Set(invoice.items.map((item) => item.productId!))], now);
+        await this.applyPurchaseDelivery(tx, received, now);
 
         if (installments.length) {
           const category = await tx.expenseCategory.upsert({
@@ -359,27 +361,19 @@ export class InvoicesService {
     return this.findOne(id);
   }
 
-  /**
-   * Fecha só as solicitações de compra já atendidas: tudo o que entrou por compra desde que a solicitação
-   * foi aberta (esta nota e as anteriores) cobre a quantidade pedida. Entrega parcial deixa a solicitação
-   * em aberto, na lista do que ainda falta chegar. Os produtos já estão travados por esta transação.
-   */
-  private async closeFulfilledRequests(tx: Prisma.TransactionClient, productIds: string[], now: Date) {
-    const open = await tx.purchaseRequest.findMany({
-      where: { productId: { in: productIds }, status: { in: [PurchaseRequestStatus.PENDING, PurchaseRequestStatus.ORDERED] } },
-      select: { id: true, productId: true, suggestedQuantity: true, createdAt: true },
-    });
-    const fulfilled: string[] = [];
-    for (const request of open) {
-      const received = await tx.stockMovement.aggregate({
-        where: { productId: request.productId, type: MovementType.IN_PURCHASE, occurredAt: { gte: request.createdAt } },
-        _sum: { quantity: true },
-      });
-      if (toNumber(received._sum.quantity ?? 0) >= toNumber(request.suggestedQuantity)) fulfilled.push(request.id);
-    }
-    if (fulfilled.length) {
-      await tx.purchaseRequest.updateMany({ where: { id: { in: fulfilled } }, data: { status: PurchaseRequestStatus.RECEIVED, closedAt: now } });
-    }
+  /** Conta apenas o que entrou nesta nota. O status é conferido no UPDATE, inclusive após esperar outra transação. */
+  private async applyPurchaseDelivery(tx: Prisma.TransactionClient, received: Map<string, Prisma.Decimal>, now: Date) {
+    if (!received.size) return;
+    const quantities = Prisma.join([...received].map(([id, quantity]) => Prisma.sql`(${id}::uuid, ${quantity}::numeric)`));
+    await tx.$executeRaw`
+      UPDATE purchase_requests r
+      SET "receivedQuantity" = LEAST(r."suggestedQuantity", r."receivedQuantity" + delivered.quantity),
+          status = CASE WHEN r."receivedQuantity" + delivered.quantity >= r."suggestedQuantity"
+                     THEN 'RECEIVED'::"PurchaseRequestStatus" ELSE r.status END,
+          "closedAt" = CASE WHEN r."receivedQuantity" + delivered.quantity >= r."suggestedQuantity" THEN ${now} ELSE r."closedAt" END,
+          "updatedAt" = ${now}
+      FROM (VALUES ${quantities}) AS delivered(product_id, quantity)
+      WHERE r."productId" = delivered.product_id AND r.status IN ('PENDING', 'ORDERED')`;
   }
 
   /**

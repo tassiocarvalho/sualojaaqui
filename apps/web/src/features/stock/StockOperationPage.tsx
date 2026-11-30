@@ -13,6 +13,7 @@ import { ENTRY_TYPES, EXIT_TYPES, MOVEMENT_LABELS, UNIT_SHORT } from '@/lib/labe
 import type { MovementType, RegisterMovementResult } from '@/lib/types';
 import { P } from '@/lib/permissions';
 import { useAuth } from '../auth/AuthProvider';
+import { announceDiscard } from '../offline/discard-result';
 import { useOffline } from '../offline/OfflineProvider';
 import type { CatalogItem } from '../offline/offline-store';
 import { invalidateStockData } from '../products/api';
@@ -62,7 +63,7 @@ function readQuickMode() {
 
 export function StockOperationPage({ mode }: { mode: Mode }) {
   const config = CONFIG[mode];
-  const { can } = useAuth();
+  const { can, user } = useAuth();
   // Ajuste manual de inventário é restrito ao administrador.
   const types = config.types.filter((t) => can(P.STOCK_ADJUST) || !t.endsWith('ADJUSTMENT'));
   const queryClient = useQueryClient();
@@ -93,6 +94,7 @@ export function StockOperationPage({ mode }: { mode: Mode }) {
   };
 
   const register = async (target: CatalogItem, amount: number) => {
+    if (!user) return;
     const payload = {
       id: uuid(),
       productId: target.id,
@@ -128,7 +130,12 @@ export function StockOperationPage({ mode }: { mode: Mode }) {
       resetForm();
     } catch (error) {
       if (isNetworkError(error)) {
-        await enqueue({ id: payload.id, kind: config.endpoint, payload, productName: target.name, unit: target.unit });
+        try {
+          await enqueue({ id: payload.id, operatorId: user.id, kind: config.endpoint, payload, productName: target.name, unit: target.unit });
+        } catch {
+          toast.error('Não foi possível salvar a movimentação neste aparelho. Confira o armazenamento e tente novamente.');
+          return;
+        }
         setSession((list) => [{ ...record, offline: true }, ...list].slice(0, 15));
         toast.info('Sem conexão: registro salvo no dispositivo', {
           description: 'Ele será enviado automaticamente quando a internet voltar.',
@@ -304,7 +311,14 @@ export function StockOperationPage({ mode }: { mode: Mode }) {
                       {item.error && <span className="block text-xs font-medium text-red-600">{item.error}</span>}
                     </span>
                     {item.error ? (
-                      <IconButton label="Descartar" onClick={() => void discard(item.id)}>
+                      <IconButton
+                        label="Descartar"
+                        onClick={() =>
+                          void discard(item.id)
+                            .then((result) => announceDiscard(result, 'movement'))
+                            .catch((error) => toast.error(errorMessage(error)))
+                        }
+                      >
                         <Trash2 className="size-4" />
                       </IconButton>
                     ) : (

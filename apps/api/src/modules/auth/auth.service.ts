@@ -326,8 +326,8 @@ export class AuthService {
   }
 
   /** Comprovante do operador para as vendas offline (ver common/auth/offline-operator.ts). */
-  async offlineOperatorToken(userId: string) {
-    const payload: OfflineOperatorPayload = { sub: userId, typ: 'offline-operator' };
+  async offlineOperatorToken(userId: string, canSell: boolean) {
+    const payload: OfflineOperatorPayload = { sub: userId, typ: 'offline-operator', canSell };
     const token = await this.jwt.signAsync(payload, { audience: OFFLINE_OPERATOR_AUDIENCE, expiresIn: OFFLINE_OPERATOR_TTL_SECONDS });
     return { token, expiresIn: OFFLINE_OPERATOR_TTL_SECONDS };
   }

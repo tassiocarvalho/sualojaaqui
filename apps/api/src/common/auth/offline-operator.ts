@@ -15,4 +15,7 @@ export const OFFLINE_OPERATOR_TTL_SECONDS = 30 * 24 * 60 * 60;
 export interface OfflineOperatorPayload {
   sub: string;
   typ: 'offline-operator';
+  canSell?: boolean;
+  iat?: number;
+  exp?: number;
 }

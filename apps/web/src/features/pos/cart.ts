@@ -4,6 +4,7 @@
  */
 import { uuid } from '@/lib/format';
 import type { Discount, Unit } from '@/lib/types';
+import type { SoldKitComponent } from '../offline/offline-store';
 
 export interface CartItem {
   key: string;
@@ -15,6 +16,7 @@ export interface CartItem {
   unitPrice: number;
   quantity: number;
   discount: Discount | null;
+  kitComponents?: SoldKitComponent[];
 }
 
 export interface RemovedItem {
@@ -39,7 +41,7 @@ export interface CartState {
   customerDocument: string | null;
 }
 
-export type CartProduct = Pick<CartItem, 'productId' | 'name' | 'sku' | 'barcode' | 'unit' | 'unitPrice'>;
+export type CartProduct = Pick<CartItem, 'productId' | 'name' | 'sku' | 'barcode' | 'unit' | 'unitPrice' | 'kitComponents'>;
 
 export type CartAction =
   | { type: 'add'; product: CartProduct; quantity: number }
@@ -74,7 +76,8 @@ export function cartReducer(state: CartState, action: CartAction): CartState {
     case 'add': {
       const { product, quantity } = action;
       const same = !isWeighed(product.unit)
-        ? state.items.find((i) => i.productId === product.productId && !i.discount && i.unitPrice === product.unitPrice)
+        ? state.items.find((i) => i.productId === product.productId && !i.discount && i.unitPrice === product.unitPrice &&
+          JSON.stringify(i.kitComponents) === JSON.stringify(product.kitComponents))
         : undefined;
       if (same) {
         return {

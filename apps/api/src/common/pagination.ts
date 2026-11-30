@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { IsInt, IsOptional, Max, Min } from 'class-validator';
+import { IsInt, IsOptional, IsUUID, Max, Min } from 'class-validator';
 
 export class PaginationQueryDto {
   @IsOptional()
@@ -21,6 +21,17 @@ export interface Paginated<T> {
   total: number;
   page: number;
   pageSize: number;
+}
+
+export class CatalogPageQueryDto extends PaginationQueryDto {
+  @IsOptional()
+  @IsUUID()
+  afterId?: string;
+}
+
+export function catalogPage<Row extends { id: string }, Item>(rows: Row[], pageSize: number, map: (row: Row) => Item) {
+  const page = rows.slice(0, pageSize);
+  return { items: page.map(map), nextCursor: rows.length > pageSize ? page.at(-1)!.id : null };
 }
 
 export const toSkipTake = ({ page, pageSize }: PaginationQueryDto) => ({

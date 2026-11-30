@@ -7,6 +7,7 @@ import { http, isNetworkError } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { formatDocument, formatPhone, isValidDocument } from '@/lib/document';
 import type { Paginated } from '@/lib/types';
+import { useAuth } from '../../auth/AuthProvider';
 import { CustomerFormModal } from '../../customers/CustomerFormModal';
 import { customersCache, type CachedCustomer } from '../../offline/offline-store';
 
@@ -17,11 +18,11 @@ export interface SaleCustomer {
 }
 
 /** Busca na API; sem internet, nos clientes salvos no aparelho. */
-async function searchCustomers(term: string): Promise<CachedCustomer[]> {
+async function searchCustomers(ownerId: string, term: string): Promise<CachedCustomer[]> {
   try {
     return (await http.get<Paginated<CachedCustomer>>('/customers', { search: term, pageSize: 8 })).items;
   } catch (error) {
-    if (isNetworkError(error)) return customersCache.search(term);
+    if (isNetworkError(error)) return customersCache.search(ownerId, term);
     throw error;
   }
 }
@@ -46,6 +47,8 @@ export function CustomerPickerModal({
   const [term, setTerm] = useState('');
   const [highlight, setHighlight] = useState(0);
   const [creating, setCreating] = useState(false);
+  const { user } = useAuth();
+  const ownerId = user?.id;
 
   useEffect(() => {
     if (open) {
@@ -60,9 +63,9 @@ export function CustomerPickerModal({
   const validDocument = looksLikeDocument && isValidDocument(digits);
 
   const { data: results = [], isFetching } = useQuery({
-    queryKey: ['pos-customers', query],
-    queryFn: () => searchCustomers(query),
-    enabled: open && query.length >= 2,
+    queryKey: ['pos-customers', ownerId, query],
+    queryFn: () => (ownerId ? searchCustomers(ownerId, query) : []),
+    enabled: Boolean(ownerId) && open && query.length >= 2,
     staleTime: 10_000,
     retry: false,
   });

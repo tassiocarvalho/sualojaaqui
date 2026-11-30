@@ -1,5 +1,5 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { JwtService, TokenExpiredError } from '@nestjs/jwt';
+import { JwtService } from '@nestjs/jwt';
 import { CashSessionStatus, MovementSource, MovementType, PaymentKind, Prisma, SaleStatus } from '@prisma/client';
 import { AuthUser } from '../../common/auth/auth-user';
 import { OFFLINE_OPERATOR_AUDIENCE, type OfflineOperatorPayload } from '../../common/auth/offline-operator';
@@ -23,8 +23,15 @@ import { StoreCreditsService } from './store-credits.service';
 import { SupervisorAuthorizationService } from './supervisor-authorization.service';
 
 const money = (value: number) => value.toFixed(2).replace('.', ',');
-/** De onde veio o operador da venda: quem enviou, o comprovante offline ou um comprovante vencido. */
-type OperatorProof = 'sender' | 'token' | 'expired';
+type OperatorProof = 'sender' | 'token';
+/**
+ * Folga entre o relógio do caixa (hora da venda) e o do servidor (emissão do comprovante do operador).
+ * Computador de loja com relógio errado é comum (minutos, às vezes horas de fuso mal configurado):
+ * a folga só impede usar um comprovante obtido muito depois para assinar uma venda antiga.
+ */
+const OPERATOR_CLOCK_SKEW_SECONDS = 12 * 60 * 60;
+type KitPartRef = { productId: string; quantity: number };
+type SaleProduct = Prisma.ProductGetPayload<{ include: { kitComponents: { include: { component: { select: { costPrice: true } } } } } }>;
 const cashClosed = (message = 'Este caixa já foi fechado') => new AppException(HttpStatus.CONFLICT, message, ErrorCode.CASH_CLOSED);
 
 /** Itens de estoque de um item vendido: o próprio produto ou, no kit, os itens dele (composição da venda). */
@@ -74,6 +81,7 @@ export class SalesService {
     });
     const byId = new Map(products.map((p) => [p.id, p]));
     for (const item of dto.items) if (!byId.has(item.productId)) throw notFound('Produto da venda');
+    const { parts, kitChanges } = await this.soldCompositions(dto, byId, offline);
 
     const divergences = this.checkPrices(dto, byId, offline);
     const payments = await this.resolvePayments(dto, offline);
@@ -111,6 +119,14 @@ export class SalesService {
         const status = await lockCashSession(tx, session.id, 'share');
         const afterClose = offline && status === CashSessionStatus.CLOSED;
         if (status !== CashSessionStatus.OPEN && !afterClose) throw cashClosed();
+        // Venda offline com horário fora do turno: o caixa que vendeu não sabia que o turno tinha sido
+        // fechado em outro aparelho, ou o relógio dele está errado. A venda aconteceu (o dinheiro está na
+        // gaveta) e entra no turno em que foi feita; a auditoria registra o horário para a conferência.
+        let outsideShift = false;
+        if (offline) {
+          const shift = await tx.cashSession.findUniqueOrThrow({ where: { id: session.id }, select: { openedAt: true, closedAt: true } });
+          outsideShift = dto.occurredAt < shift.openedAt || Boolean(shift.closedAt && dto.occurredAt > shift.closedAt);
+        }
 
         // Fiado: o limite é conferido com o cliente travado — duas vendas simultâneas não estouram o limite.
         let creditAuthorizedById: string | null = null;
@@ -153,7 +169,8 @@ export class SalesService {
                 data: dto.items.map((item, index) => {
                   const product = byId.get(item.productId)!;
                   const calculated = totals.items[index];
-                  const kit = product.isKit ? product.kitComponents : null;
+                  // Kit: a composição que saiu (cancelamento e devolução devolvem exatamente estes itens).
+                  const kit = parts[index];
                   return {
                     position: index + 1,
                     productId: product.id,
@@ -164,9 +181,9 @@ export class SalesService {
                     unitPrice: item.unitPrice,
                     // Kit: custo = soma dos custos dos itens.
                     unitCost: kit
-                      ? Math.round(kit.reduce((sum, c) => sum + toNumber(c.component.costPrice) * toNumber(c.quantity), 0) * 10_000) / 10_000
+                      ? Math.round(kit.reduce((sum, c) => sum + toNumber(c.costPrice) * c.quantity, 0) * 10_000) / 10_000
                       : product.costPrice,
-                    kitComponents: kit ? toJson(kit.map((c) => ({ productId: c.componentId, quantity: toNumber(c.quantity) }))) : undefined,
+                    kitComponents: kit ? toJson(kit.map((c) => ({ productId: c.componentId, quantity: c.quantity }))) : undefined,
                     discountType: item.discount?.value ? item.discount.type : null,
                     discountValue: item.discount?.value ? item.discount.value : null,
                     discount: fromCents(calculated.discountCents),
@@ -181,6 +198,8 @@ export class SalesService {
                   paymentMethodId: p.method.id,
                   methodName: p.method.name,
                   methodKind: p.method.kind,
+                  feePercent: p.method.feePercent,
+                  settlementDays: p.method.settlementDays,
                   amount: p.amount,
                   storeCreditId: p.method.kind === PaymentKind.STORE_CREDIT ? p.storeCreditId : null,
                   installments: p.method.kind === PaymentKind.ON_ACCOUNT ? (p.installments ?? 1) : null,
@@ -210,11 +229,12 @@ export class SalesService {
         const allowNegative = offline || !settings.pos.blockSaleWithoutStock;
         const lines = dto.items.flatMap((item, index) => {
           const product = byId.get(item.productId)!;
-          return product.isKit
-            ? product.kitComponents.map((c, k) => ({
+          const kit = parts[index];
+          return kit
+            ? kit.map((c, k) => ({
                 id: deterministicUuid(`sale:${dto.id}:${index}:${k}`),
                 productId: c.componentId,
-                quantity: Math.round(item.quantity * toNumber(c.quantity) * 1000) / 1000,
+                quantity: Math.round(item.quantity * c.quantity * 1000) / 1000,
                 note: `Venda nº ${created.number} (kit ${product.name})`,
               }))
             : [{ id: deterministicUuid(`sale:${dto.id}:${index}`), productId: item.productId, quantity: item.quantity, note: `Venda nº ${created.number}` }];
@@ -237,6 +257,18 @@ export class SalesService {
             ip,
           });
         }
+        const base = { userId: operator.id, entity: 'sale', entityId: view.id, ip };
+        if (kitChanges.length) {
+          // Kit alterado entre a venda offline e o envio: a baixa foi pela composição vendida.
+          entries.push({ ...base, action: 'sale.kit-changed', details: toJson({ number: view.number, items: kitChanges }) });
+        }
+        if (outsideShift) {
+          entries.push({
+            ...base,
+            action: 'sale.outside-shift',
+            details: { number: view.number, occurredAt: dto.occurredAt.toISOString(), sessionId: session.id, sentById: user.id },
+          });
+        }
         return { view, link: await this.audit.logInTransaction(tx, ...entries) };
       });
     } catch (error) {
@@ -250,6 +282,62 @@ export class SalesService {
 
     this.audit.anchor(result.link);
     return { sale: result.view, duplicated: false };
+  }
+
+  /**
+   * Composição de cada item: null para produto simples; para kit, os itens que saíram e o custo deles.
+   * O caixa manda a composição que viu na hora da venda. Se o kit mudou depois:
+   *  - venda offline: vale a composição vendida (é a mercadoria que saiu do balcão), e a diferença
+   *    vai para a auditoria — a venda não fica presa na fila;
+   *  - venda online: é recusada (o kit mudou no meio do atendimento; o operador refaz o item).
+   */
+  private async soldCompositions(dto: CreateSaleDto, byId: Map<string, SaleProduct>, offline: boolean) {
+    const conflict = (name: string, detail: string) =>
+      new AppException(HttpStatus.CONFLICT, `A composição de "${name}" mudou${detail}. Confira o kit e passe o item de novo.`, ErrorCode.CONFLICT);
+    const kitChanges: { productId: string; name: string; sold: KitPartRef[]; current: KitPartRef[] }[] = [];
+    const plan = dto.items.map((item) => {
+      const product = byId.get(item.productId)!;
+      const current = product.isKit
+        ? product.kitComponents.map((c) => ({ componentId: c.componentId, quantity: toNumber(c.quantity), costPrice: c.component.costPrice }))
+        : null;
+      const sold = item.kitComponents;
+      const same =
+        !sold ||
+        (sold.length === (current?.length ?? 0) &&
+          new Set(sold.map((c) => c.productId)).size === sold.length &&
+          sold.every((c) => current?.some((part) => part.componentId === c.productId && part.quantity === c.quantity)));
+      if (same) return { current, sold: null };
+      if (!offline) throw conflict(product.name, ' durante a venda');
+      // Era produto simples na venda e virou kit: não há como baixar o "kit" (ele não tem estoque próprio).
+      if (!sold.length) throw conflict(product.name, ' depois da venda (era um produto simples)');
+      kitChanges.push({
+        productId: product.id,
+        name: product.name,
+        sold: sold.map((c) => ({ productId: c.productId, quantity: c.quantity })),
+        current: (current ?? []).map((c) => ({ productId: c.componentId, quantity: c.quantity })),
+      });
+      return { current, sold };
+    });
+
+    const soldIds = [...new Set(plan.flatMap(({ sold }) => (sold ?? []).map((c) => c.productId)))];
+    const soldProducts = soldIds.length
+      ? new Map((await this.prisma.product.findMany({ where: { id: { in: soldIds } }, select: { id: true, costPrice: true, isKit: true } })).map((p) => [p.id, p]))
+      : new Map<string, { id: string; costPrice: Prisma.Decimal; isKit: boolean }>();
+    const parts = plan.map(({ current, sold }, index) => {
+      if (!sold) return current;
+      return sold.map((c) => {
+        const component = soldProducts.get(c.productId);
+        if (!component || component.isKit) throw conflict(byId.get(dto.items[index].productId)!.name, ' e um item vendido não existe mais como produto simples');
+        return { componentId: c.productId, quantity: c.quantity, costPrice: component.costPrice };
+      });
+    });
+    return { parts, kitChanges };
+  }
+
+  /** Se a venda já foi gravada (para a fila offline conferir antes de descartar). */
+  async status(id: string) {
+    const sale = await this.prisma.sale.findUnique({ where: { id }, select: { number: true } });
+    return sale ? { recorded: true, number: sale.number } : { recorded: false, number: null };
   }
 
   /** Cancela uma venda do turno aberto e devolve os itens ao estoque. */
@@ -471,20 +559,32 @@ export class SalesService {
    * acontecer depois, com outra pessoa logada, e as autorizações de supervisor estão presas a quem vendeu.
    */
   private async resolveOperator(dto: CreateSaleDto, sender: AuthUser): Promise<{ operator: AuthUser; proof: OperatorProof }> {
-    if (dto.offline !== true || !dto.operatorToken) return { operator: sender, proof: 'sender' };
+    if (dto.offline !== true || !dto.operatorToken) {
+      if (dto.expectedOperatorId && dto.expectedOperatorId !== sender.id) {
+        throw badRequest('Entre com o operador que registrou a venda para enviá-la');
+      }
+      return { operator: sender, proof: 'sender' };
+    }
+    const soldAt = Math.floor(dto.occurredAt.getTime() / 1000);
     let payload: OfflineOperatorPayload;
     try {
-      payload = await this.jwt.verifyAsync<OfflineOperatorPayload>(dto.operatorToken, { audience: OFFLINE_OPERATOR_AUDIENCE });
-    } catch (error) {
-      // Vencido (venda parada na fila por semanas): ela aconteceu; fica no nome de quem envia, e a auditoria registra.
-      if (error instanceof TokenExpiredError) return { operator: sender, proof: 'expired' };
+      payload = await this.jwt.verifyAsync<OfflineOperatorPayload>(dto.operatorToken, {
+        audience: OFFLINE_OPERATOR_AUDIENCE,
+        clockTimestamp: soldAt,
+      });
+    } catch {
       throw badRequest('Comprovante do operador inválido');
     }
-    if (payload.typ !== 'offline-operator') throw badRequest('Comprovante do operador inválido');
+    if (payload.typ !== 'offline-operator' || payload.canSell === false || !payload.iat || !payload.exp || soldAt < payload.iat - OPERATOR_CLOCK_SKEW_SECONDS) {
+      throw badRequest('Comprovante do operador inválido para a data da venda');
+    }
+    if (dto.expectedOperatorId && payload.sub !== dto.expectedOperatorId) {
+      throw badRequest('O comprovante não pertence ao operador que registrou a venda');
+    }
     if (payload.sub === sender.id) return { operator: sender, proof: 'token' };
 
     const user = await this.prisma.user.findUnique({ where: { id: payload.sub } });
-    if (!user || !hasPermission(user.role, Permission.POS_SELL)) throw badRequest('Comprovante do operador inválido');
+    if (!user || (payload.canSell !== true && !hasPermission(user.role, Permission.POS_SELL))) throw badRequest('Comprovante do operador inválido');
     // Pode ter sido desativado depois: a venda aconteceu enquanto ele estava no caixa.
     return {
       operator: {
@@ -521,7 +621,7 @@ export class SalesService {
           total: sale.total,
           offline: sale.offline,
           ...(origin.operator.id !== user.id && { sentById: user.id }),
-          ...(origin.proof === 'expired' && { operatorProof: 'vencido: venda no nome de quem enviou' }),
+          ...(dto.offline && origin.proof === 'sender' && { operatorProof: 'sem comprovante: operador autenticado no envio' }),
         },
       },
     ];

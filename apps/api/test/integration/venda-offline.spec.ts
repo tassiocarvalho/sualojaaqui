@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { ApiClient, adminClient, createUser, newId, seedProduct, startApp, TestContext } from './helpers';
+import { ADMIN_PIN, ApiClient, adminClient, createUser, newId, seedProduct, startApp, TestContext } from './helpers';
 
 /**
  * Vendas feitas sem internet e enviadas depois: o caixa pode ter sido fechado em outro aparelho nesse
@@ -79,6 +79,19 @@ describe('venda offline enviada depois', () => {
     const online = await ana.client.post('/sales', salePayload(sessionId, 10, { payments: [{ methodId: pixId, amount: 10 }] }));
     expect(online.status).toBe(409);
     expect(online.body.code).toBe('CASH_CLOSED');
+
+    // O caixa da Ana, sem internet, não soube do fechamento e vendeu mais R$ 10 depois dele: o dinheiro
+    // também está na gaveta. A venda entra no turno, sinalizada na auditoria e no relatório.
+    const late = salePayload(sessionId, 10, {
+      offline: true,
+      operatorToken: await operatorToken(ana.client),
+      occurredAt: new Date(new Date(closed.body.closedAt).getTime() + 1000).toISOString(),
+    });
+    const afterClosing = await ana.client.post('/sales', late);
+    expect(afterClosing.status, JSON.stringify(afterClosing.body)).toBe(201);
+    expect(await ctx.prisma.sale.count({ where: { sessionId } })).toBe(2);
+    expect(await ctx.prisma.auditLog.count({ where: { action: 'sale.outside-shift', entityId: late.id } })).toBe(1);
+    expect((await manager.get(`/cash/sessions/${sessionId}`)).body.lateSales).toEqual({ count: 2, total: 40, cash: 40 });
   });
 
   it('outra pessoa envia a fila: a venda fica no nome de quem vendeu, com a autorização de desconto dela', async () => {
@@ -132,5 +145,65 @@ describe('venda offline enviada depois', () => {
     const response = await fetch(`${ctx.baseUrl}/auth/me`, { headers: { cookie: `vl_session=${valid}` } });
     expect(response.status).toBe(401);
     expect(asSession.hasSession()).toBe(false);
+  });
+
+  it('kit alterado depois da venda offline: baixa pela composição vendida e a diferença vai para a auditoria', async () => {
+    const sessionId = await openSession(ana.client);
+    const component = await seedProduct(ctx.prisma, { name: 'Componente', sku: 'OFFKIT1', salePrice: 4, stock: 20 });
+    const kit = await ctx.prisma.product.create({
+      data: {
+        name: 'Kit offline', sku: 'OFFKIT', categoryId: component.categoryId, unit: 'UN', salePrice: 10, isKit: true,
+        replenishmentEnabled: false, avgDailyConsumption: 0, maxDailyConsumption: 0, leadTimeDays: 0,
+        minimumStock: 0, safetyStock: 0, reorderPoint: 0,
+        kitComponents: { create: { componentId: component.id, quantity: 2 } },
+      },
+    });
+    // No balcão o kit levava 1 unidade do componente; depois o cadastro passou para 2.
+    const sold = { productId: kit.id, quantity: 1, unitPrice: 10, kitComponents: [{ productId: component.id, quantity: 1 }] };
+
+    // Online (operador no balcão), a mudança no meio do atendimento é recusada: ele passa o item de novo.
+    const online = await ana.client.post('/sales', salePayload(sessionId, 10, { items: [sold], payments: [{ methodId: pixId, amount: 10 }] }));
+    expect(online.status).toBe(409);
+
+    // Offline, a venda já aconteceu: não fica presa na fila.
+    const payload = salePayload(sessionId, 10, { offline: true, operatorToken: await operatorToken(ana.client), items: [sold] });
+    const sent = await ana.client.post('/sales', payload);
+    expect(sent.status, JSON.stringify(sent.body)).toBe(201);
+    expect(Number((await ctx.prisma.product.findUniqueOrThrow({ where: { id: component.id } })).currentStock)).toBe(19);
+    const item = await ctx.prisma.saleItem.findFirstOrThrow({ where: { saleId: payload.id } });
+    expect(item.kitComponents).toEqual([{ productId: component.id, quantity: 1 }]); // cancelamento e devolução devolvem isto
+    const changed = await ctx.prisma.auditLog.findFirstOrThrow({ where: { action: 'sale.kit-changed', entityId: payload.id } });
+    expect(changed.details).toMatchObject({ items: [{ sold: [{ quantity: 1 }], current: [{ quantity: 2 }] }] });
+  });
+
+  it('o caixa confere no servidor se uma venda ou movimentação da fila já foi gravada', async () => {
+    const sessionId = await openSession(ana.client);
+    const sale = salePayload(sessionId, 10, { offline: true, operatorToken: await operatorToken(ana.client) });
+    expect((await ana.client.get(`/sales/${sale.id}/status`)).body).toEqual({ recorded: false, number: null });
+    const created = await ana.client.post('/sales', sale);
+    // Outro operador também consegue conferir (ele pode estar logado no caixa quando a fila é revista).
+    expect((await bruno.client.get(`/sales/${sale.id}/status`)).body).toEqual({ recorded: true, number: created.body.sale.number });
+
+    const movementId = newId();
+    expect((await admin.get(`/stock/movements/${movementId}/status`)).body).toEqual({ recorded: false });
+    const pin = { headers: { 'x-operation-pin': ADMIN_PIN } };
+    expect((await admin.request('POST', '/stock/entries', { id: movementId, productId: product.id, type: 'IN_PURCHASE', quantity: 1 }, pin)).status).toBe(201);
+    expect((await admin.get(`/stock/movements/${movementId}/status`)).body).toEqual({ recorded: true });
+  });
+
+  it('relógio do caixa atrasado: a venda entra; comprovante usado dias antes de ser emitido é recusado', async () => {
+    const sessionId = await openSession(ana.client);
+    await ctx.prisma.cashSession.update({ where: { id: sessionId }, data: { openedAt: new Date(Date.now() - 5 * 86_400_000) } });
+    const token = await operatorToken(ana.client);
+    const at = (hoursAgo: number) => new Date(Date.now() - hoursAgo * 3_600_000).toISOString();
+
+    // Relógio 2 horas atrasado: comum, e a venda é válida.
+    const behind = await bruno.client.post('/sales', salePayload(sessionId, 10, { offline: true, operatorToken: token, occurredAt: at(2) }));
+    expect(behind.status, JSON.stringify(behind.body)).toBe(201);
+    expect((await ctx.prisma.sale.findUniqueOrThrow({ where: { id: behind.body.sale.id } })).operatorId).toBe(ana.id);
+
+    // Três dias antes do comprovante existir: não foi a Ana que estava logada.
+    const backdated = await bruno.client.post('/sales', salePayload(sessionId, 10, { offline: true, operatorToken: token, occurredAt: at(72) }));
+    expect(backdated.status).toBe(400);
   });
 });

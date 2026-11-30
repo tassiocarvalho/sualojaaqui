@@ -100,6 +100,16 @@ export class DiscountDto {
   value: number;
 }
 
+class SoldKitComponentDto {
+  @IsUUID()
+  productId: string;
+
+  @IsNumber({ maxDecimalPlaces: 3 })
+  @Min(0.001)
+  @Max(100_000)
+  quantity: number;
+}
+
 export class SaleItemDto {
   @IsUUID()
   productId: string;
@@ -119,6 +129,14 @@ export class SaleItemDto {
   @ValidateNested()
   @Type(() => DiscountDto)
   discount?: DiscountDto;
+
+  /** Composição observada no balcão, usada para detectar alterações enquanto a venda fica na fila. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(30)
+  @ValidateNested({ each: true })
+  @Type(() => SoldKitComponentDto)
+  kitComponents?: SoldKitComponentDto[];
 }
 
 export class PaymentDto {
@@ -234,6 +252,10 @@ export class CreateSaleDto {
   @IsString()
   @MaxLength(2000)
   operatorToken?: string;
+
+  @IsOptional()
+  @IsUUID()
+  expectedOperatorId?: string;
 }
 
 /** Venda em andamento cancelada inteira no caixa (Esc) antes de finalizar — só para a auditoria. */

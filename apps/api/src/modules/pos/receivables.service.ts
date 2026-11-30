@@ -274,7 +274,7 @@ export class ReceivablesService {
     user: AuthUser,
     ip: string,
     sessionId: string,
-    method: { id: string; name: string; kind: PaymentKind },
+    method: { id: string; name: string; kind: PaymentKind; feePercent: Prisma.Decimal; settlementDays: number },
     amountCents: number,
     receivedCents: number,
   ) {
@@ -309,6 +309,8 @@ export class ReceivablesService {
           paymentMethodId: method.id,
           methodName: method.name,
           methodKind: method.kind,
+          feePercent: method.feePercent,
+          settlementDays: method.settlementDays,
           amount: fromCents(amountCents),
           received: fromCents(receivedCents),
           change: fromCents(receivedCents - amountCents),
@@ -401,14 +403,21 @@ export class ReceivablesService {
    * antigas que sejam) e o histórico recente: as 100 últimas parcelas já pagas ou canceladas e os 50
    * últimos recebimentos. Os totais dizem quanto do histórico ficou de fora.
    */
-  async statement(customerId: string) {
-    const order = [{ dueDate: 'desc' as const }, { installment: 'desc' as const }];
+  async statement(customerId: string, { closedPage, receiptPage } = { closedPage: 1, receiptPage: 1 }) {
+    const order = [{ dueDate: 'desc' as const }, { installment: 'desc' as const }, { id: 'asc' as const }];
+    const closedPageSize = 100;
+    const receiptPageSize = 50;
+    const closedSkip = (closedPage - 1) * closedPageSize;
+    const receiptSkip = (receiptPage - 1) * receiptPageSize;
     const closedWhere = { customerId, status: { not: ReceivableStatus.OPEN } };
     const [open, closed, closedTotal, receipts, receiptsTotal, info] = await Promise.all([
       this.prisma.receivable.findMany({ where: { customerId, status: ReceivableStatus.OPEN }, include: receivableInclude, orderBy: order }),
-      this.prisma.receivable.findMany({ where: closedWhere, include: receivableInclude, orderBy: order, take: 100 }),
+      this.prisma.receivable.findMany({ where: closedWhere, include: receivableInclude, orderBy: order, skip: closedSkip, take: closedPageSize }),
       this.prisma.receivable.count({ where: closedWhere }),
-      this.prisma.customerReceipt.findMany({ where: { customerId }, include: receiptInclude, orderBy: { occurredAt: 'desc' }, take: 50 }),
+      this.prisma.customerReceipt.findMany({
+        where: { customerId }, include: receiptInclude, orderBy: [{ occurredAt: 'desc' }, { id: 'asc' }],
+        skip: receiptSkip, take: receiptPageSize,
+      }),
       this.prisma.customerReceipt.count({ where: { customerId } }),
       this.creditInfo(customerId),
     ]);
@@ -418,8 +427,10 @@ export class ReceivablesService {
       receivables: receivables.map(toReceivableView),
       receipts: receipts.map((r) => toReceiptView(r)),
       // Histórico além do que veio (as parcelas em aberto vêm sempre todas).
-      hiddenClosedReceivables: Math.max(closedTotal - closed.length, 0),
-      hiddenReceipts: Math.max(receiptsTotal - receipts.length, 0),
+      hiddenClosedReceivables: Math.max(closedTotal - closedSkip - closed.length, 0),
+      hiddenReceipts: Math.max(receiptsTotal - receiptSkip - receipts.length, 0),
+      closedPagination: { page: closedPage, pageSize: closedPageSize, total: closedTotal },
+      receiptPagination: { page: receiptPage, pageSize: receiptPageSize, total: receiptsTotal },
     };
   }
 

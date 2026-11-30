@@ -263,7 +263,7 @@ function CustomerDetailModal({ id, onClose, onEdit }: { id: string | null; onClo
               </dl>
             )}
 
-            {!anonymized && <CustomerCreditPanel customerId={customer.id} limit={customer.creditLimit} />}
+            {!anonymized && <CustomerCreditPanel key={customer.id} customerId={customer.id} limit={customer.creditLimit} />}
 
             {can(P.SALES_READ) && (
               <div>

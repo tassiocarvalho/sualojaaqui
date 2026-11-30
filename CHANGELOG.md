@@ -27,6 +27,10 @@ Cada versão do sistema, da mais nova para a mais antiga. A versão instalada ap
 - **Nota de entrada:** salvar a nota enquanto ela era lançada podia dar entrada com os itens antigos.
 - **Solicitações de pedido** duplicadas para o mesmo produto, **configurações** que se perdiam ao salvar ao mesmo tempo e **produto virando kit** com estoque próprio.
 - **Integração com PDV externo:** uma venda com um item errado não baixa mais os outros itens.
+- **Vendas feitas sem internet:** entram mesmo que o caixa tenha sido fechado em outro computador nesse meio-tempo (o relatório do caixa mostra à parte o que chegou depois), ficam no nome de quem vendeu mesmo que outra pessoa esteja logada no envio, e um kit alterado depois da venda dá baixa pelos itens que realmente saíram.
+- **Fila de envio:** descartar um registro confere antes se ele já chegou ao sistema; duas abas abertas não atrapalham o envio uma da outra.
+- **Relatórios:** taxas, prazos e custos de perdas ficam gravados em cada lançamento — mudar o cadastro depois não altera o histórico. Entregas parciais mostram quanto falta receber.
+- **Backup de uma versão anterior:** restaurado nesta versão, volta com o histórico de entregas, taxas e custos reconstruído.
 - Venda com muitos itens até 10 vezes mais rápida, e o caixa não fica esperando sem limite quando a rede cai: em 15 segundos a venda vai para a fila offline.
 - Atualização de componentes com falhas de segurança conhecidas.
 

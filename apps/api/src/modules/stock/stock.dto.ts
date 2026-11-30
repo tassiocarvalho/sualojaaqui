@@ -59,6 +59,10 @@ abstract class MovementDto {
   @IsDate()
   @MaxDate(inNearFuture, { message: 'Data da movimentação no futuro' })
   occurredAt?: Date;
+
+  @IsOptional()
+  @IsUUID()
+  expectedOperatorId?: string;
 }
 
 export class RegisterEntryDto extends MovementDto {

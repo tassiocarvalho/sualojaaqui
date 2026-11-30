@@ -23,6 +23,48 @@ const FORMAT_VERSION = 1;
 /** Parâmetros por INSERT em lote (o limite do PostgreSQL é 65.535). */
 const MAX_PARAMS = 30_000;
 
+/**
+ * Colunas criadas depois que um backup foi feito. O app aplica as migrations antes de restaurar, então
+ * o banco já tem a coluna, mas o arquivo antigo não traz o valor: ela ficaria no padrão (zero ou vazio),
+ * que não é o histórico. Para cada uma, a mesma reconstrução que a migration fez nos dados existentes.
+ * Cada migration que acrescenta coluna com reconstrução deve acrescentar a sua aqui.
+ */
+const RESTORE_BACKFILLS = [
+  // 20261130120000_recebimentos_e_historico_financeiro
+  {
+    table: 'purchase_requests',
+    column: 'receivedQuantity',
+    sql: `WITH delivered AS (
+            SELECT r.id, SUM(ROUND(i.quantity * i.factor, 3)) AS quantity
+            FROM "purchase_requests" r
+            JOIN "purchase_invoice_items" i ON i."productId" = r."productId"
+            JOIN "purchase_invoices" n ON n.id = i."invoiceId" AND n."finalizedAt" >= r."createdAt"
+            WHERE r.status IN ('PENDING', 'ORDERED') AND n.status = 'FINALIZED'
+            GROUP BY r.id
+          )
+          UPDATE "purchase_requests" r SET "receivedQuantity" = LEAST(r."suggestedQuantity", d.quantity)
+          FROM delivered d WHERE r.id = d.id`,
+  },
+  {
+    table: 'sale_payments',
+    column: 'feePercent',
+    sql: `UPDATE "sale_payments" p SET "feePercent" = m."feePercent", "settlementDays" = m."settlementDays"
+          FROM "payment_methods" m WHERE m.id = p."paymentMethodId" AND p."feePercent" IS NULL`,
+  },
+  {
+    table: 'customer_receipts',
+    column: 'feePercent',
+    sql: `UPDATE "customer_receipts" r SET "feePercent" = m."feePercent", "settlementDays" = m."settlementDays"
+          FROM "payment_methods" m WHERE m.id = r."paymentMethodId" AND r."feePercent" IS NULL`,
+  },
+  {
+    table: 'stock_movements',
+    column: 'unitCost',
+    sql: `UPDATE "stock_movements" m SET "unitCost" = p."costPrice"
+          FROM "products" p WHERE p.id = m."productId" AND m.type = 'OUT_LOSS' AND m."unitCost" IS NULL`,
+  },
+];
+
 /** Procura a pasta do Google Drive para computador ("G:\Meu Drive", ou espelhada na pasta do usuário). */
 export function findGoogleDrive() {
   const candidates = [];
@@ -207,6 +249,15 @@ export function createBackupService({ connection, log }) {
           if (!columns) continue; // tabela que não existe mais nesta versão
           if (!Array.isArray(rows)) throw new Error(`Backup inválido: tabela ${table}`);
           await insertRows(client, table, columns, rows);
+        }
+        // Backup de uma versão anterior: reconstrói as colunas que ele não tinha.
+        for (const { table, column, sql } of RESTORE_BACKFILLS) {
+          const rows = payload.tables[table];
+          const exists = tables.get(table)?.some((c) => c.name === column);
+          if (exists && Array.isArray(rows) && rows.length > 0 && !(column in rows[0])) {
+            await client.query(sql);
+            log(`Restauração: ${table}.${column} reconstruída (backup de versão anterior)`);
+          }
         }
         await resetSequences(client);
         await client.query('COMMIT');

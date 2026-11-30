@@ -66,5 +66,48 @@ describe('extrato do fiado', () => {
     expect(statement.body.credit.open).toBe(40);
     expect(statement.body.hiddenClosedReceivables).toBe(30);
     expect(statement.body.receivables).toHaveLength(101);
+    const second = await admin.get(`/customers/${customer.id}/statement?closedPage=2`);
+    expect(second.status).toBe(200);
+    expect(second.body.closedPagination).toEqual({ page: 2, pageSize: 100, total: 130 });
+    expect(second.body.receivables).toHaveLength(31);
   });
+});
+
+it('o catálogo por cursor continua após remoção da linha que marcou a página', async () => {
+  await seedProduct(ctx.prisma, { name: 'Catálogo A', sku: 'CUR-A', salePrice: 10, stock: 1 });
+  await seedProduct(ctx.prisma, { name: 'Catálogo B', sku: 'CUR-B', salePrice: 10, stock: 1 });
+  const first = await admin.get('/products?search=CUR-&pageSize=1&afterId=00000000-0000-0000-0000-000000000000');
+  expect(first.status, JSON.stringify(first.body)).toBe(200);
+  expect(first.body.nextCursor).toBe(first.body.items[0].id);
+  await ctx.prisma.product.update({ where: { id: first.body.nextCursor }, data: { deletedAt: new Date() } });
+  const second = await admin.get(`/products?search=CUR-&pageSize=1&afterId=${first.body.nextCursor}`);
+  expect(second.status, JSON.stringify(second.body)).toBe(200);
+  expect(second.body.items).toHaveLength(1);
+  expect(second.body.items[0].id).not.toBe(first.body.nextCursor);
+  expect(second.body.nextCursor).toBeNull();
+});
+
+it('importa 5.000 produtos com estoque inicial e conserva os saldos num reajuste', async () => {
+  const create = await admin.post('/products/import', {
+    headers: ['sku', 'nome', 'categoria', 'unidade', 'estoque_inicial'],
+    rows: Array.from({ length: 5000 }, (_, i) => [`LOTE-${i}`, `Produto ${i}`, 'Importação de teste', 'UN', '2']),
+    mode: 'create',
+    createCategories: true,
+    dryRun: false,
+  });
+  expect(create.status, JSON.stringify(create.body).slice(0, 500)).toBe(200);
+  expect(create.body.summary.create).toBe(5000);
+  expect(await ctx.prisma.stockMovement.count({ where: { product: { sku: { startsWith: 'LOTE-' } }, quantity: 2 } })).toBe(5000);
+
+  const update = await admin.post('/products/import', {
+    headers: ['sku', 'preco_venda', 'estoque_inicial'],
+    rows: [['LOTE-0', '7,50', '10']],
+    mode: 'upsert',
+    createCategories: false,
+    dryRun: false,
+  });
+  expect(update.status, JSON.stringify(update.body)).toBe(200);
+  const product = await ctx.prisma.product.findUniqueOrThrow({ where: { sku: 'LOTE-0' } });
+  expect(Number(product.salePrice)).toBe(7.5);
+  expect(Number(product.currentStock)).toBe(2);
 });

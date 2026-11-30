@@ -84,7 +84,8 @@ export function PurchaseRequestsPage() {
     return [...map.values()].sort((a, b) => (a.label === null ? 1 : b.label === null ? -1 : a.label.localeCompare(b.label)));
   })();
   const estimate = (items: PurchaseRequest[]) =>
-    items.reduce((sum, r) => sum + r.suggestedQuantity * (r.supplier?.lastCost ?? r.product.lastCost ?? 0), 0);
+    items.reduce((sum, r) => sum + (r.status === 'PENDING' || r.status === 'ORDERED' ? r.remainingQuantity : r.suggestedQuantity)
+      * (r.supplier?.lastCost ?? r.product.lastCost ?? 0), 0);
   const columns = 6 + (canManage ? 1 : 0);
 
   return (
@@ -160,6 +161,9 @@ export function PurchaseRequestsPage() {
                       </td>
                       <td className="text-right font-semibold tabular-nums text-slate-900">
                         {formatQuantity(request.suggestedQuantity, request.product.unit)}
+                        {request.receivedQuantity > 0 && (request.status === 'PENDING' || request.status === 'ORDERED') && (
+                          <p className="text-xs font-normal text-slate-500">Faltam {formatQuantity(request.remainingQuantity, request.product.unit)}</p>
+                        )}
                         {!grouped && request.supplier && <p className="text-xs font-normal text-slate-500">{request.supplier.tradeName || request.supplier.name}</p>}
                       </td>
                       <td className="hidden text-right tabular-nums text-slate-600 sm:table-cell">

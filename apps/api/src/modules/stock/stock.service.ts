@@ -3,8 +3,9 @@ import { MovementSource, MovementType, Prisma, PurchaseRequestStatus } from '@pr
 import { toNumber } from '../../common/decimal';
 import { AppException, badRequest, ErrorCode, notFound } from '../../common/errors';
 import { Paginated, toSkipTake } from '../../common/pagination';
-import { compareIds, transactionWithRetry } from '../../common/prisma/locks';
+import { compareIds, lockProduct, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { AuditService } from '../audit/audit.service';
 import { needsReorder, suggestOrderQuantity } from '../products/domain/replenishment';
 import { productInclude, toProductView } from '../products/product.view';
 import { SettingsService } from '../settings/settings.service';
@@ -30,6 +31,7 @@ const AUTO_REQUEST_NOTE = 'Gerada automaticamente: estoque atingiu o ponto de pe
 const balanceSelect = {
   id: true,
   currentStock: true,
+  costPrice: true,
   replenishmentEnabled: true,
   minimumStock: true,
   safetyStock: true,
@@ -48,7 +50,7 @@ const movementInclude = {
 
 type MovementWithRelations = Prisma.StockMovementGetPayload<{ include: typeof movementInclude }>;
 
-const toMovementView = (movement: MovementWithRelations) => ({
+const toMovementView = ({ unitCost: _unitCost, ...movement }: MovementWithRelations) => ({
   ...movement,
   quantity: toNumber(movement.quantity),
   balanceAfter: toNumber(movement.balanceAfter),
@@ -60,6 +62,7 @@ export class StockService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly settings: SettingsService,
+    private readonly audit: AuditService,
   ) {}
 
   /**
@@ -69,14 +72,26 @@ export class StockService {
    *  3. em saídas, gera uma solicitação de pedido se o saldo atingiu o ponto de pedido.
    * É idempotente pelo `id`: reenviar a mesma movimentação (ex.: sincronização offline) não duplica.
    */
-  async register(command: RegisterMovementCommand) {
+  async register(command: RegisterMovementCommand, ip: string) {
     const settings = await this.settings.get();
-    return transactionWithRetry(this.prisma, (tx) =>
-      this.registerInTransaction(tx, command, {
+    const { result, link } = await transactionWithRetry(this.prisma, async (tx) => {
+      await lockProduct(tx, command.productId);
+      const result = await this.registerInTransaction(tx, command, {
         allowNegative: settings.allowNegativeStock,
         coverageDays: settings.orderCoverageDays,
-      }),
-    );
+      });
+      const link = result.duplicated ? null : await this.audit.logInTransaction(tx, {
+        userId: command.userId ?? undefined,
+        action: 'stock.movement',
+        entity: 'stock-movement',
+        entityId: result.movement.id,
+        details: { productId: command.productId, type: command.type, quantity: command.quantity },
+        ip,
+      });
+      return { result, link };
+    });
+    this.audit.anchor(link);
+    return result;
   }
 
   /**
@@ -123,6 +138,7 @@ export class StockService {
         type: command.type,
         quantity: command.quantity,
         balanceAfter: product.currentStock,
+        unitCost: command.type === MovementType.OUT_LOSS ? product.costPrice : undefined,
         note: command.note,
         source: command.source ?? MovementSource.APP,
         userId: command.userId,
@@ -175,6 +191,7 @@ export class StockService {
         type: command.type,
         quantity: command.quantity,
         balanceAfter: row.currentStock,
+        unitCost: command.type === MovementType.OUT_LOSS ? row.costPrice : undefined,
         note: command.note,
         source: command.source ?? MovementSource.APP,
         userId: command.userId,
@@ -186,6 +203,11 @@ export class StockService {
     await tx.stockMovement.createMany({ data: movements });
     await this.createPurchaseRequestsIfNeeded(tx, [...afterExit.values()], options.coverageDays);
     return { registered: movements.length, results };
+  }
+
+  /** Se a movimentação já foi gravada (para a fila offline conferir antes de descartar). */
+  async exists(id: string) {
+    return (await this.prisma.stockMovement.count({ where: { id } })) > 0;
   }
 
   async list(query: ListMovementsQueryDto): Promise<Paginated<ReturnType<typeof toMovementView>>> {

@@ -4,6 +4,7 @@ import type { CookieOptions, Response } from 'express';
 import { env } from '../../config/env';
 import { AuthUser, SESSION_COOKIE } from '../../common/auth/auth-user';
 import { AllowPendingPasswordChange, ClientIp, CurrentUser, Public } from '../../common/auth/decorators';
+import { hasPermission, Permission } from '../../common/auth/permissions';
 import {
   AcceptTermsDto,
   ChangePasswordDto,
@@ -71,7 +72,7 @@ export class AuthController {
   @Get('offline-token')
   @Header('Cache-Control', 'no-store')
   offlineToken(@CurrentUser() user: AuthUser) {
-    return this.auth.offlineOperatorToken(user.id);
+    return this.auth.offlineOperatorToken(user.id, hasPermission(user.role, Permission.POS_SELL));
   }
 
   @Post('change-password')

@@ -1,8 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import { MovementType, Prisma, Unit } from '@prisma/client';
+import { randomUUID } from 'node:crypto';
 import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsString, MaxLength } from 'class-validator';
 import { toNumber } from '../../common/decimal';
 import { badRequest } from '../../common/errors';
+import { transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { calculateIndicators, ConsumptionProfile } from './domain/replenishment';
@@ -105,6 +107,7 @@ export class ProductImportService {
       this.prisma.category.findMany({ select: { id: true, name: true, parentId: true } }),
     ]);
     const bySku = new Map(existingBySku.map((p) => [p.sku, p]));
+    const byBarcode = new Map(existingByBarcode.map((p) => [p.barcode, p]));
     const seenSku = new Map<string, number>();
     const seenBarcode = new Map<string, number>();
 
@@ -124,7 +127,7 @@ export class ProductImportService {
       if (product.barcode) {
         if (seenBarcode.has(product.barcode)) errors.push(`Código de barras repetido na planilha (linha ${seenBarcode.get(product.barcode)})`);
         seenBarcode.set(product.barcode, line);
-        const owner = existingByBarcode.find((p) => p.barcode === product.barcode);
+        const owner = byBarcode.get(product.barcode);
         if (owner && owner.sku !== sku) errors.push(`Código de barras já usado por "${owner.name}" (${owner.sku})`);
       }
 
@@ -152,8 +155,10 @@ export class ProductImportService {
     };
     if (dto.dryRun || summary.errors > 0 || results.length === 0) return { applied: false, summary, rows: results };
 
-    await this.prisma.$transaction(
+    const link = await transactionWithRetry(
+      this.prisma,
       async (tx) => {
+        const categories = await tx.category.findMany({ select: { id: true, name: true, parentId: true } });
         const cache = new Map<string, string>();
         const categoryId = async (name: string, sub: string | null | undefined) => {
           const cacheKey = `${key(name)}/${key(sub ?? '')}`;
@@ -161,6 +166,7 @@ export class ProductImportService {
           if (cached) return cached;
           let parent = categories.find((c) => !c.parentId && key(c.name) === key(name));
           if (!parent) {
+            if (!dto.createCategories) throw badRequest(`A categoria "${name}" deixou de existir. Confira a planilha novamente.`);
             parent = await tx.category.create({ data: { name: name.trim() }, select: { id: true, name: true, parentId: true } });
             categories.push(parent);
           }
@@ -168,6 +174,7 @@ export class ProductImportService {
           if (sub) {
             let child = categories.find((c) => c.parentId === parent!.id && key(c.name) === key(sub));
             if (!child) {
+              if (!dto.createCategories) throw badRequest(`A subcategoria "${sub}" deixou de existir. Confira a planilha novamente.`);
               child = await tx.category.create({ data: { name: sub.trim(), parentId: parent.id }, select: { id: true, name: true, parentId: true } });
               categories.push(child);
             }
@@ -177,15 +184,35 @@ export class ProductImportService {
           return id;
         };
 
+        const staged = [];
         for (const { product, existing } of valid) {
           const category = product.category ? await categoryId(product.category, product.subcategory) : undefined;
+          staged.push({ product, existing, category });
+        }
+
+        const ids = staged.flatMap(({ existing }) => existing ? [existing.id] : []);
+        if (ids.length) {
+          await tx.$queryRaw`SELECT id FROM products WHERE id = ANY(${ids}::uuid[]) ORDER BY id FOR NO KEY UPDATE`;
+        }
+        const current = new Map((await tx.product.findMany({ where: { id: { in: ids } } })).map((product) => [product.id, product]));
+        const products: Prisma.ProductCreateManyInput[] = [];
+        const initialMovements: Prisma.StockMovementCreateManyInput[] = [];
+        const occurredAt = new Date();
+        for (const { product, existing, category } of staged) {
           if (existing) {
-            const enabled = product.replenishmentEnabled ?? existing.replenishmentEnabled;
+            const latest = current.get(existing.id);
+            if (!latest || latest.deletedAt || latest.sku !== product.sku) {
+              throw badRequest(`O produto "${product.sku}" mudou durante a importação. Confira a planilha novamente.`);
+            }
+            const enabled = !latest.isKit && (product.replenishmentEnabled ?? latest.replenishmentEnabled);
             const profile = this.profile(enabled, {
-              avgDailyConsumption: product.avgDailyConsumption ?? toNumber(existing.avgDailyConsumption),
-              maxDailyConsumption: product.maxDailyConsumption ?? toNumber(existing.maxDailyConsumption),
-              leadTimeDays: product.leadTimeDays ?? existing.leadTimeDays,
+              avgDailyConsumption: product.avgDailyConsumption ?? toNumber(latest.avgDailyConsumption),
+              maxDailyConsumption: product.maxDailyConsumption ?? toNumber(latest.maxDailyConsumption),
+              leadTimeDays: product.leadTimeDays ?? latest.leadTimeDays,
             });
+            if (profile.maxDailyConsumption < profile.avgDailyConsumption) {
+              throw badRequest(`Consumo máximo menor que o médio em "${product.sku}". Confira a planilha novamente.`);
+            }
             await tx.product.update({
               where: { id: existing.id },
               data: {
@@ -205,47 +232,52 @@ export class ProductImportService {
           const enabled = product.replenishmentEnabled ?? true;
           const profile = this.profile(enabled, product);
           const initialStock = product.initialStock ?? 0;
-          const created = await tx.product.create({
-            data: {
-              name: product.name!,
-              sku: product.sku,
-              barcode: product.barcode ?? null,
-              categoryId: category!,
-              unit: product.unit as Unit,
-              salePrice: product.salePrice ?? 0,
-              costPrice: product.costPrice ?? 0,
-              lastCost: product.costPrice ?? 0,
-              replenishmentEnabled: enabled,
-              ...profile,
-              ...calculateIndicators(profile),
-              currentStock: initialStock,
-            },
+          const id = randomUUID();
+          products.push({
+            id,
+            name: product.name!,
+            sku: product.sku,
+            barcode: product.barcode ?? null,
+            categoryId: category!,
+            unit: product.unit as Unit,
+            salePrice: product.salePrice ?? 0,
+            costPrice: product.costPrice ?? 0,
+            lastCost: product.costPrice ?? 0,
+            replenishmentEnabled: enabled,
+            ...profile,
+            ...calculateIndicators(profile),
+            currentStock: initialStock,
           });
           if (initialStock > 0) {
-            await tx.stockMovement.create({
-              data: {
-                productId: created.id,
-                type: MovementType.IN_ADJUSTMENT,
-                quantity: initialStock,
-                balanceAfter: initialStock,
-                note: 'Estoque inicial (importação de planilha)',
-                userId: actor.id,
-                occurredAt: new Date(),
-              },
+            initialMovements.push({
+              productId: id,
+              type: MovementType.IN_ADJUSTMENT,
+              quantity: initialStock,
+              balanceAfter: initialStock,
+              note: 'Estoque inicial (importação de planilha)',
+              userId: actor.id,
+              occurredAt,
             });
           }
         }
+        for (let start = 0; start < products.length; start += 500) {
+          await tx.product.createMany({ data: products.slice(start, start + 500) });
+        }
+        for (let start = 0; start < initialMovements.length; start += 500) {
+          await tx.stockMovement.createMany({ data: initialMovements.slice(start, start + 500) });
+        }
+        return this.audit.logInTransaction(tx, {
+          userId: actor.id,
+          action: 'product.import',
+          entity: 'product',
+          details: { created: summary.create, updated: summary.update, mode: dto.mode },
+          ip: actor.ip,
+        });
       },
-      { timeout: 120_000 },
+      { maxWait: 10_000, timeout: 120_000 },
     );
 
-    await this.audit.log({
-      userId: actor.id,
-      action: 'product.import',
-      entity: 'product',
-      details: { created: summary.create, updated: summary.update, mode: dto.mode } as Prisma.InputJsonValue,
-      ip: actor.ip,
-    });
+    this.audit.anchor(link);
     return { applied: true, summary, rows: results };
   }
 

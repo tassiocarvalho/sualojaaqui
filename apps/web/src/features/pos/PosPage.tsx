@@ -28,7 +28,7 @@ import type { CashSession, Discount, PaymentMethod, Sale, StoreCredit } from '@/
 import { useAuth } from '../auth/AuthProvider';
 import { useSupervisorAuthorization } from '../auth/SupervisorAuthProvider';
 import { useBranding } from '../branding/BrandingProvider';
-import { downloadAll, mergeById } from '../offline/download-all';
+import { downloadAll } from '../offline/download-all';
 import { customersCache, type CachedCustomer, type CatalogItem, type SalePayload } from '../offline/offline-store';
 import { useOffline } from '../offline/OfflineProvider';
 import { PendingQueueModal } from '../offline/PendingQueueModal';
@@ -88,11 +88,6 @@ function beep(kind: 'ok' | 'error') {
 }
 
 /** Guarda no aparelho os clientes ativos (nome e documento), para identificar o cliente sem internet. */
-async function refreshCustomers() {
-  const { items, complete } = await downloadAll<CachedCustomer>('/customers', { status: 'active' }, 50);
-  const fresh = items.map(({ id, name, document, phone }) => ({ id, name, document, phone }));
-  await customersCache.save(complete ? fresh : mergeById(await customersCache.all(), fresh));
-}
 
 /** Monta a venda para exibir/imprimir quando ela foi registrada sem internet. */
 function offlineSale(
@@ -189,11 +184,19 @@ export function PosPage() {
   }, []);
   // Preços, saldos e clientes frescos no aparelho ao abrir o caixa (base para vender offline).
   const canReadCustomers = can(P.CUSTOMER_READ);
+  const operatorId = user?.id;
   useEffect(() => {
     if (!online) return;
     void refreshCatalog().catch(() => undefined);
-    if (canReadCustomers) void refreshCustomers().catch(() => undefined);
-  }, [online, refreshCatalog, canReadCustomers]);
+  }, [online, refreshCatalog]);
+  useEffect(() => {
+    if (!online || !canReadCustomers || !operatorId) return;
+    let canceled = false;
+    void downloadAll<CachedCustomer>('/customers', { status: 'active' }).then((items) => {
+      if (!canceled) return customersCache.save(operatorId, items);
+    }).catch(() => undefined);
+    return () => { canceled = true; };
+  }, [online, canReadCustomers, operatorId]);
 
   const totals = useMemo(() => {
     try {
@@ -222,6 +225,10 @@ export function PosPage() {
   // ─── Itens ───────────────────────────────────────────────────────────────────
 
   const addProduct = (product: CatalogItem, quantity: number) => {
+    if (product.isKit && !product.components?.length) {
+      toast.error(`Atualize o catálogo para conferir a composição de "${product.name}".`);
+      return;
+    }
     if (!product.salePrice || product.salePrice <= 0) {
       beep('error');
       toast.error(`"${product.name}" está sem preço de venda`, { description: 'Peça ao administrador para cadastrar o preço.' });
@@ -241,7 +248,11 @@ export function PosPage() {
     dispatch({
       type: 'add',
       quantity,
-      product: { productId: product.id, name: product.name, sku: product.sku, barcode: product.barcode, unit: product.unit, unitPrice: product.salePrice },
+      product: {
+        productId: product.id, name: product.name, sku: product.sku, barcode: product.barcode, unit: product.unit, unitPrice: product.salePrice,
+        kitComponents: product.components?.map(({ productId, quantity }) => ({ productId, quantity }))
+          .sort((a, b) => a.productId.localeCompare(b.productId)) ?? (product.isKit === false ? [] : undefined),
+      },
     });
   };
 
@@ -301,7 +312,9 @@ export function PosPage() {
       id: cart.saleId,
       sessionId: session.id,
       occurredAt: new Date().toISOString(),
-      items: cart.items.map((i) => ({ productId: i.productId, quantity: i.quantity, unitPrice: i.unitPrice, discount: i.discount ?? undefined })),
+      items: cart.items.map((i) => ({
+        productId: i.productId, quantity: i.quantity, unitPrice: i.unitPrice, discount: i.discount ?? undefined, kitComponents: i.kitComponents,
+      })),
       orderDiscount: cart.orderDiscount ?? undefined,
       payments: payments.map((p) => ({ methodId: p.methodId, amount: p.amount, storeCreditId: p.storeCreditId, installments: p.installments })),
       customerId: cart.customer?.id,
@@ -316,12 +329,18 @@ export function PosPage() {
       completeSale(result.sale, false);
     } catch (error) {
       if (isNetworkError(error)) {
-        await enqueueSale({
-          id: payload.id,
-          payload: { ...payload, operatorToken: operatorProof?.token },
-          authorizationToken: cart.authorization?.token,
-          total: fromCents(totals.totalCents),
-        });
+        try {
+          await enqueueSale({
+            id: payload.id,
+            operatorId: user.id,
+            payload: { ...payload, operatorToken: operatorProof?.token },
+            authorizationToken: cart.authorization?.token,
+            total: fromCents(totals.totalCents),
+          });
+        } catch {
+          toast.error('Não foi possível salvar a venda neste aparelho. Confira o armazenamento e tente novamente.');
+          return;
+        }
         completeSale(offlineSale(payload, cart, session, { id: user.id, name: user.name }, paymentMethods), true);
       } else if (error instanceof ApiError && error.code === 'CASH_CLOSED') {
         toast.error('Este caixa foi fechado. Abra um novo caixa para continuar.');

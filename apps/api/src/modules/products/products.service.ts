@@ -3,7 +3,7 @@ import { MovementType, Prisma } from '@prisma/client';
 import { toNumber } from '../../common/decimal';
 import { badRequest, notFound } from '../../common/errors';
 import { toJson } from '../../common/json';
-import { Paginated, toSkipTake } from '../../common/pagination';
+import { catalogPage, toSkipTake } from '../../common/pagination';
 import { lockProduct, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
@@ -23,7 +23,7 @@ export class ProductsService {
     private readonly audit: AuditService,
   ) {}
 
-  async list(query: ListProductsQueryDto): Promise<Paginated<ProductView>> {
+  async list(query: ListProductsQueryDto) {
     const where: Prisma.ProductWhereInput = {
       deletedAt: null,
       ...(query.categoryId && {
@@ -43,9 +43,16 @@ export class ProductsService {
       ...(await this.statusFilter(query.status)),
     };
 
+    if (query.afterId) {
+      const rows = await this.prisma.product.findMany({
+        where: { AND: [where, { id: { gt: query.afterId } }] },
+        include: productInclude,
+        orderBy: { id: 'asc' },
+        take: query.pageSize + 1,
+      });
+      return catalogPage(rows, query.pageSize, toProductView);
+    }
     const [products, total] = await this.prisma.$transaction([
-      // Desempate pelo id: com nomes iguais, a ordem é sempre a mesma e a paginação não pula nem repete
-      // (a cópia offline do catálogo percorre todas as páginas).
       this.prisma.product.findMany({ where, include: productInclude, orderBy: [{ name: 'asc' }, { id: 'asc' }], ...toSkipTake(query) }),
       this.prisma.product.count({ where }),
     ]);

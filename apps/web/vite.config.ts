@@ -34,9 +34,10 @@ export default defineConfig({
         navigateFallbackDenylist: [/^\/api\//, /\.pdf$/], // o manual em PDF abre direto, não pela tela do sistema
         runtimeCaching: [
           {
-            // Consultas à API: tenta a rede e, sem internet, usa a última resposta salva.
+            // Só as consultas necessárias para reabrir o PDV offline.
             urlPattern: ({ url, request }) =>
-              url.pathname.startsWith('/api/') && request.method === 'GET' && !url.pathname.startsWith('/api/integration'),
+              request.method === 'GET' &&
+              ['/api/auth/me', '/api/cash/current', '/api/payment-methods', '/api/settings', '/api/settings/branding'].includes(url.pathname),
             handler: 'NetworkFirst',
             options: {
               cacheName: 'api',

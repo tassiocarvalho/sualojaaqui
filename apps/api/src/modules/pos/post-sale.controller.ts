@@ -29,6 +29,14 @@ class PreviewQueryDto {
   number?: number;
 }
 
+class StatementQueryDto {
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1)
+  closedPage = 1;
+
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1)
+  receiptPage = 1;
+}
+
 @Controller('returns')
 export class ReturnsController {
   constructor(private readonly returns: ReturnsService) {}
@@ -129,8 +137,8 @@ export class ReceivablesController {
 
   @Get('customers/:id/statement')
   @RequirePermissions(Permission.CUSTOMER_READ)
-  statement(@Param('id', ParseUUIDPipe) id: string) {
-    return this.receivables.statement(id);
+  statement(@Param('id', ParseUUIDPipe) id: string, @Query() query: StatementQueryDto) {
+    return this.receivables.statement(id, query);
   }
 
   /** Recebimento do fiado no caixa. */

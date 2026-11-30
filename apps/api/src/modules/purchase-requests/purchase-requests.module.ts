@@ -89,6 +89,8 @@ const toRequestView = (request: RequestWithRelations) => {
   return {
     ...request,
     suggestedQuantity: toNumber(request.suggestedQuantity),
+    receivedQuantity: toNumber(request.receivedQuantity),
+    remainingQuantity: toNumber(Prisma.Decimal.max(0, request.suggestedQuantity.sub(request.receivedQuantity))),
     stockAtRequest: toNumber(request.stockAtRequest),
     reorderPoint: toNumber(request.reorderPoint),
     product: { ...product, currentStock: toNumber(product.currentStock), lastCost: toNumber(product.lastCost) },

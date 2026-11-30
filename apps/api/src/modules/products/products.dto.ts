@@ -19,7 +19,7 @@ import {
   ValidateIf,
   ValidateNested,
 } from 'class-validator';
-import { PaginationQueryDto } from '../../common/pagination';
+import { CatalogPageQueryDto } from '../../common/pagination';
 
 const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
 const emptyToUndefined = ({ value }: { value: unknown }) =>
@@ -136,7 +136,7 @@ export class UpdateProductDto extends PartialType(OmitType(CreateProductDto, ['i
 export const STOCK_STATUS_FILTERS = ['OUT_OF_STOCK', 'CRITICAL', 'REORDER', 'OK', 'ATTENTION'] as const;
 export type StockStatusFilter = (typeof STOCK_STATUS_FILTERS)[number];
 
-export class ListProductsQueryDto extends PaginationQueryDto {
+export class ListProductsQueryDto extends CatalogPageQueryDto {
   @IsOptional()
   @Transform(emptyToUndefined)
   @IsString()

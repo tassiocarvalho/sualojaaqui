@@ -11,6 +11,7 @@ import { buildCashFlow, FlowEvent, settlementDate } from './domain/cash-flow';
 // 'ON_ACCOUNT': o fiado vira conta a receber). A taxa segue netOfFee (domain/cash-flow.ts): arredondada
 // em cada pagamento, ROUND(centavos × taxa / 100).
 const MAX_DAYS = 366;
+const MAX_SETTLEMENT_DAYS = 365;
 const cents = (value: number) => Math.round(value * 100);
 const reais = (value: number) => value / 100;
 
@@ -42,11 +43,9 @@ export class FinanceReportsService {
   async cashFlow(query: { from?: string; to?: string }) {
     const today = todayIso();
     const { from, to } = this.period(query.from, query.to, () => ({ from: `${today.slice(0, 7)}-01`, to: addDays(today, 30) }));
-    const methods = await this.prisma.paymentMethod.findMany();
-    const methodById = new Map(methods.map((m) => [m.id, m]));
-    const maxSettlement = Math.max(0, ...methods.map((m) => m.settlementDays));
-    // Vendas de antes do período podem cair na conta dentro dele (prazo do cartão).
-    const salesFrom = bounds(addDays(from, -maxSettlement), to).start;
+    // Vendas de antes do período podem cair na conta dentro dele (prazo do cartão). Volta só o maior prazo
+    // que existe de fato (nas formas e nos pagamentos já gravados), não um ano inteiro a cada consulta.
+    const salesFrom = bounds(addDays(from, -(await this.maxSettlementDays())), to).start;
     const { start, end } = bounds(from, to);
 
     // As somas são feitas no banco: chegam aqui algumas linhas por forma de pagamento e intervalo de 15 minutos,
@@ -81,22 +80,22 @@ export class FinanceReportsService {
     const events: FlowEvent[] = [];
     let feesCents = 0;
     for (const row of sales) {
-      const method = methodById.get(row.methodId);
+      const date = settlementDate(localDay(row.slot), row.settlementDays);
+      if (date < from || date > to) continue;
       feesCents += Number(row.fee);
       events.push({
-        date: settlementDate(localDay(row.slot), method?.settlementDays ?? 0),
+        date,
         cents: Number(row.net),
         direction: 'IN',
         category: `Vendas · ${row.methodName}`,
       });
     }
     for (const row of receipts) {
-      const method = methodById.get(row.methodId);
-      events.push({ date: settlementDate(localDay(row.slot), method?.settlementDays ?? 0), cents: Number(row.net), direction: 'IN', category: 'Fiado recebido' });
+      events.push({ date: settlementDate(localDay(row.slot), row.settlementDays), cents: Number(row.net), direction: 'IN', category: 'Fiado recebido' });
     }
     for (const row of receivables) {
       const balance = cents(toNumber(row._sum.amount ?? 0)) - cents(toNumber(row._sum.paidAmount ?? 0));
-      events.push({ date: isoDate(row.dueDate)!, cents: balance, direction: 'IN', category: 'Fiado a receber' });
+      events.push({ date: isoDate(row.dueDate)!, cents: balance, direction: 'IN', category: 'Fiado a receber', pending: true });
     }
 
     const categoryNames = new Map(
@@ -106,7 +105,7 @@ export class FinanceReportsService {
       events.push({ date: isoDate(row.day)!, cents: cents(toNumber(row.total)), direction: 'OUT', category: row.category });
     }
     for (const row of payablesOpen) {
-      events.push({ date: isoDate(row.dueDate)!, cents: cents(toNumber(row._sum.amount ?? 0)), direction: 'OUT', category: categoryNames.get(row.categoryId) ?? '' });
+      events.push({ date: isoDate(row.dueDate)!, cents: cents(toNumber(row._sum.amount ?? 0)), direction: 'OUT', category: categoryNames.get(row.categoryId) ?? '', pending: true });
     }
     for (const r of refunds) {
       events.push({ date: localDay(r.createdAt), cents: cents(toNumber(r.total)), direction: 'OUT', category: 'Devoluções a clientes' });
@@ -126,17 +125,35 @@ export class FinanceReportsService {
   }
 
   /**
+   * Maior prazo de recebimento possível: o das formas cadastradas (pagamentos sem prazo gravado usam o
+   * da forma) e o gravado em cada pagamento e recebimento (a forma pode ter tido prazo maior no passado).
+   * Os índices em "settlementDays" fazem cada máximo ser uma leitura só.
+   */
+  private async maxSettlementDays() {
+    const [methods, payments, receipts] = await Promise.all([
+      this.prisma.paymentMethod.aggregate({ _max: { settlementDays: true } }),
+      this.prisma.salePayment.aggregate({ _max: { settlementDays: true } }),
+      this.prisma.customerReceipt.aggregate({ _max: { settlementDays: true } }),
+    ]);
+    const days = Math.max(0, methods._max.settlementDays ?? 0, payments._max.settlementDays ?? 0, receipts._max.settlementDays ?? 0);
+    return Math.min(days, MAX_SETTLEMENT_DAYS);
+  }
+
+  /**
    * Vendas por intervalo de 15 minutos e forma de pagamento, já pelo líquido. Mesmas regras de antes,
    * feitas pelo banco: fiado e vale não são dinheiro entrando; o troco sai do dinheiro entregue (dos
    * pagamentos em dinheiro da venda, na ordem); a taxa da forma é arredondada em cada pagamento.
    */
   private salesBySlot(fromTime: Date, toTime: Date) {
-    return this.prisma.$queryRaw<{ slot: Date; methodId: string; methodName: string; net: Prisma.Decimal; fee: Prisma.Decimal }[]>`
+    return this.prisma.$queryRaw<{ slot: Date; settlementDays: number; methodName: string; net: Prisma.Decimal; fee: Prisma.Decimal }[]>`
       WITH pay AS (
         SELECT s.id AS sale_id, p.id AS payment_id, s."occurredAt" AS at, ROUND(s."change" * 100) AS change_cents,
-               p."paymentMethodId" AS method_id, p."methodName" AS method_name, p."methodKind"::text AS kind,
+               p."methodName" AS method_name, p."methodKind"::text AS kind,
+               COALESCE(p."feePercent", m."feePercent", 0) AS fee_percent,
+               COALESCE(p."settlementDays", m."settlementDays", 0) AS settlement_days,
                ROUND(p.amount * 100) AS cents
         FROM sales s JOIN sale_payments p ON p."saleId" = s.id
+        LEFT JOIN payment_methods m ON m.id = p."paymentMethodId"
         WHERE s.status = 'COMPLETED'
           AND s."occurredAt" BETWEEN (${fromTime.toISOString()}::timestamptz AT TIME ZONE 'UTC') AND (${toTime.toISOString()}::timestamptz AT TIME ZONE 'UTC')
           AND p."methodKind" NOT IN ('STORE_CREDIT', 'ON_ACCOUNT')
@@ -149,10 +166,10 @@ export class FinanceReportsService {
         FROM pay
       ),
       charged AS (
-        SELECT net.*, ROUND(net.amount * COALESCE(m."feePercent", 0) / 100) AS fee
-        FROM net LEFT JOIN payment_methods m ON m.id = net.method_id
+        SELECT net.*, ROUND(net.amount * net.fee_percent / 100) AS fee
+        FROM net
       )
-      SELECT date_bin('15 minutes', at, TIMESTAMP '2000-01-01') AS slot, method_id AS "methodId", method_name AS "methodName",
+      SELECT date_bin('15 minutes', at, TIMESTAMP '2000-01-01') AS slot, settlement_days AS "settlementDays", method_name AS "methodName",
              SUM(amount - fee) AS net, SUM(fee) AS fee
       FROM charged
       GROUP BY 1, 2, 3`;
@@ -160,9 +177,10 @@ export class FinanceReportsService {
 
   /** Recebimentos do fiado por intervalo de 15 minutos e forma, pelo líquido (taxa por recebimento). */
   private receiptsBySlot(fromTime: Date, toTime: Date) {
-    return this.prisma.$queryRaw<{ slot: Date; methodId: string; net: Prisma.Decimal }[]>`
-      SELECT date_bin('15 minutes', r."occurredAt", TIMESTAMP '2000-01-01') AS slot, r."paymentMethodId" AS "methodId",
-             SUM(ROUND(r.amount * 100) - ROUND(ROUND(r.amount * 100) * COALESCE(m."feePercent", 0) / 100)) AS net
+    return this.prisma.$queryRaw<{ slot: Date; settlementDays: number; net: Prisma.Decimal }[]>`
+      SELECT date_bin('15 minutes', r."occurredAt", TIMESTAMP '2000-01-01') AS slot,
+             COALESCE(r."settlementDays", m."settlementDays", 0) AS "settlementDays",
+             SUM(ROUND(r.amount * 100) - ROUND(ROUND(r.amount * 100) * COALESCE(r."feePercent", m."feePercent", 0) / 100)) AS net
       FROM customer_receipts r LEFT JOIN payment_methods m ON m.id = r."paymentMethodId"
       WHERE r."occurredAt" BETWEEN (${fromTime.toISOString()}::timestamptz AT TIME ZONE 'UTC') AND (${toTime.toISOString()}::timestamptz AT TIME ZONE 'UTC')
       GROUP BY 1, 2`;
@@ -196,7 +214,7 @@ export class FinanceReportsService {
         WHERE s.status = 'COMPLETED' AND ${inPeriod(Prisma.sql`s."occurredAt"`)}`,
       // Taxa das formas que não são dinheiro na mão (cartão, PIX...): fiado, vale e dinheiro não têm taxa.
       this.prisma.$queryRaw<{ total: Prisma.Decimal | null }[]>`
-        SELECT SUM(ROUND(ROUND(p.amount * 100) * COALESCE(m."feePercent", 0) / 100)) AS total
+        SELECT SUM(ROUND(ROUND(p.amount * 100) * COALESCE(p."feePercent", m."feePercent", 0) / 100)) AS total
         FROM sale_payments p JOIN sales s ON s.id = p."saleId" LEFT JOIN payment_methods m ON m.id = p."paymentMethodId"
         WHERE s.status = 'COMPLETED' AND ${inPeriod(Prisma.sql`s."occurredAt"`)}
           AND p."methodKind" NOT IN ('STORE_CREDIT', 'ON_ACCOUNT', 'CASH')`,
@@ -206,7 +224,7 @@ export class FinanceReportsService {
         FROM sale_return_items i JOIN sale_returns r ON r.id = i."returnId"
         WHERE i.restock AND ${inPeriod(Prisma.sql`r."createdAt"`)}`,
       this.prisma.$queryRaw<{ total: Prisma.Decimal | null }[]>`
-        SELECT SUM(ROUND(p."costPrice" * m.quantity * 100)) AS total
+        SELECT SUM(ROUND(COALESCE(m."unitCost", p."costPrice") * m.quantity * 100)) AS total
         FROM stock_movements m JOIN products p ON p.id = m."productId"
         WHERE m.type = 'OUT_LOSS' AND ${inPeriod(Prisma.sql`m."occurredAt"`)}`,
       this.prisma.payable.findMany({

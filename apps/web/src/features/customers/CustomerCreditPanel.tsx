@@ -2,7 +2,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { Ban, Printer } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
-import { Badge, LoadingState, Tabs } from '@/components/ui/Display';
+import { Badge, ErrorState, LoadingState, Pagination, Tabs } from '@/components/ui/Display';
 import { IconButton } from '@/components/ui/Button';
 import { errorMessage, http } from '@/lib/api';
 import { cn } from '@/lib/cn';
@@ -21,15 +21,19 @@ export function CustomerCreditPanel({ customerId, limit }: { customerId: string;
   const { can } = useAuth();
   const queryClient = useQueryClient();
   const printer = usePrinter();
-  const statement = useCustomerStatement(customerId);
+  const [closedPage, setClosedPage] = useState(1);
+  const [receiptPage, setReceiptPage] = useState(1);
+  const statement = useCustomerStatement(customerId, closedPage, receiptPage);
   const credits = useCustomerCredits(customerId);
   const [tab, setTab] = useState<'fiado' | 'recebimentos' | 'vales'>('fiado');
 
   if (statement.isLoading) return <LoadingState />;
+  if (statement.isError) return <ErrorState message="Não foi possível carregar o extrato" onRetry={statement.refetch} />;
   const data = statement.data;
   if (!data) return null;
   const { credit } = data;
-  const hasAnything = limit > 0 || data.receivables.length > 0 || (credits.data?.length ?? 0) > 0;
+  const hasAnything = limit > 0 || data.receivables.length > 0 ||
+    data.closedPagination.total > 0 || data.receiptPagination.total > 0 || (credits.data?.length ?? 0) > 0;
   if (!hasAnything) return <p className="rounded-lg bg-slate-50 px-3 py-2 text-sm text-slate-500">Sem fiado nem vale-troca. O limite do fiado é definido pelo gerente em “Editar”.</p>;
 
   const cancelCredit = async (voucher: StoreCredit) => {
@@ -63,7 +67,7 @@ export function CustomerCreditPanel({ customerId, limit }: { customerId: string;
         onChange={setTab}
         options={[
           { value: 'fiado', label: 'Parcelas', count: data.receivables.filter((r) => r.status === 'OPEN').length },
-          { value: 'recebimentos', label: 'Recebimentos', count: data.receipts.length },
+          { value: 'recebimentos', label: 'Recebimentos', count: data.receiptPagination.total },
           { value: 'vales', label: 'Vales-troca', count: credits.data?.filter((c) => c.status === 'ACTIVE').length ?? 0 },
         ]}
       />
@@ -92,13 +96,11 @@ export function CustomerCreditPanel({ customerId, limit }: { customerId: string;
             ))}
           </ul>
         ))}
-      {tab === 'fiado' && data.hiddenClosedReceivables > 0 && (
-        <p className="text-xs text-slate-500">
-          Todas as parcelas em aberto estão na lista. Do histórico, aparecem as 100 mais recentes ({data.hiddenClosedReceivables} parcela(s) pagas ou canceladas mais antigas não aparecem).
-        </p>
-      )}
-      {tab === 'recebimentos' && data.hiddenReceipts > 0 && (
-        <p className="text-xs text-slate-500">Aparecem os 50 recebimentos mais recentes ({data.hiddenReceipts} mais antigo(s) não aparecem).</p>
+      {tab === 'fiado' && data.closedPagination.total > data.closedPagination.pageSize && (
+        <div>
+          <p className="text-xs text-slate-500">Páginas do histórico de parcelas pagas e canceladas</p>
+          <Pagination {...data.closedPagination} onChange={setClosedPage} />
+        </div>
       )}
       {tab === 'recebimentos' &&
         (data.receipts.length === 0 ? (
@@ -123,6 +125,7 @@ export function CustomerCreditPanel({ customerId, limit }: { customerId: string;
             ))}
           </ul>
         ))}
+      {tab === 'recebimentos' && <Pagination {...data.receiptPagination} onChange={setReceiptPage} />}
       {tab === 'vales' &&
         (!credits.data?.length ? (
           <p className="text-sm text-slate-500">Nenhum vale-troca.</p>

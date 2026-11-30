@@ -35,7 +35,7 @@ import { hasPermission, Permission } from '../../common/auth/permissions';
 import { toNumber } from '../../common/decimal';
 import { isValidDocument, onlyDigits } from '../../common/document';
 import { badRequest, conflict, notFound } from '../../common/errors';
-import { Paginated, PaginationQueryDto, toSkipTake } from '../../common/pagination';
+import { CatalogPageQueryDto, catalogPage, toSkipTake } from '../../common/pagination';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { SettingsService } from '../settings/settings.service';
@@ -123,7 +123,7 @@ class UpdateCustomerDto extends PartialType(CustomerDto) {
   active?: boolean;
 }
 
-class ListCustomersQueryDto extends PaginationQueryDto {
+class ListCustomersQueryDto extends CatalogPageQueryDto {
   @IsOptional()
   @Transform(({ value }) => (typeof value === 'string' ? value.trim() || undefined : value))
   @IsString()
@@ -169,7 +169,7 @@ export class CustomersService {
     private readonly settings: SettingsService,
   ) {}
 
-  async list(query: ListCustomersQueryDto): Promise<Paginated<ReturnType<typeof toCustomerView>>> {
+  async list(query: ListCustomersQueryDto) {
     const term = query.search;
     const digits = term ? onlyDigits(term) : '';
     const where: Prisma.CustomerWhereInput = {
@@ -181,8 +181,16 @@ export class CustomersService {
         ],
       }),
     };
+    if (query.afterId) {
+      const rows = await this.prisma.customer.findMany({
+        where: { ...where, id: { gt: query.afterId } },
+        select: { id: true, name: true, document: true, phone: true },
+        orderBy: { id: 'asc' },
+        take: query.pageSize + 1,
+      });
+      return catalogPage(rows, query.pageSize, (row) => row);
+    }
     const [items, total] = await this.prisma.$transaction([
-      // Desempate pelo id: a cópia offline percorre todas as páginas sem pular nem repetir.
       this.prisma.customer.findMany({ where, orderBy: [{ name: 'asc' }, { id: 'asc' }], ...toSkipTake(query) }),
       this.prisma.customer.count({ where }),
     ]);

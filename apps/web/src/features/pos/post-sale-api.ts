@@ -36,10 +36,10 @@ export const useCustomerCredit = (customerId: string | null | undefined, enabled
     staleTime: 5_000,
   });
 
-export const useCustomerStatement = (customerId: string | null) =>
+export const useCustomerStatement = (customerId: string | null, closedPage: number, receiptPage: number) =>
   useQuery({
-    queryKey: ['customers', 'statement', customerId],
-    queryFn: () => http.get<CustomerStatement>(`/customers/${customerId}/statement`),
+    queryKey: ['customers', 'statement', customerId, closedPage, receiptPage],
+    queryFn: () => http.get<CustomerStatement>(`/customers/${customerId}/statement`, { closedPage, receiptPage }),
     enabled: Boolean(customerId),
   });
 

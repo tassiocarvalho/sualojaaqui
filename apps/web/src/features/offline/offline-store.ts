@@ -12,9 +12,30 @@ import type { Customer, Discount, MovementType, Product, Unit } from '@/lib/type
 const outboxStore = createStore('vl-estoque-outbox', 'movements');
 const salesStore = createStore('pdv-sales-outbox', 'sales');
 const catalogStore = createStore('vl-estoque-catalog', 'catalog');
+let queueBusy = false;
+
+/** Coordena envio e descarte entre abas da mesma origem. */
+export async function withQueueLock(work: () => Promise<void>): Promise<boolean> {
+  if (navigator.locks) {
+    return navigator.locks.request('sualojaaqui-offline-queue', { ifAvailable: true }, async (lock) => {
+      if (!lock) return false;
+      await work();
+      return true;
+    });
+  }
+  if (queueBusy) return false;
+  queueBusy = true;
+  try {
+    await work();
+    return true;
+  } finally {
+    queueBusy = false;
+  }
+}
 
 export interface PendingMovement {
   id: string;
+  operatorId?: string;
   kind: 'entries' | 'exits';
   payload: {
     id: string;
@@ -34,7 +55,7 @@ export interface SalePayload {
   id: string;
   sessionId: string;
   occurredAt: string;
-  items: { productId: string; quantity: number; unitPrice: number; discount?: Discount }[];
+  items: { productId: string; quantity: number; unitPrice: number; discount?: Discount; kitComponents?: SoldKitComponent[] }[];
   orderDiscount?: Discount;
   /** methodId: forma cadastrada. method: código de fábrica (vendas offline de versões anteriores). */
   payments: { methodId?: string; method?: string; amount: number; storeCreditId?: string; installments?: number }[];
@@ -47,6 +68,7 @@ export interface SalePayload {
 
 export interface PendingSale {
   id: string;
+  operatorId?: string;
   payload: SalePayload;
   /** Token de autorização de desconto do supervisor (preso a esta venda). */
   authorizationToken?: string;
@@ -61,7 +83,6 @@ export const outbox = {
   },
   add: (movement: PendingMovement) => set(movement.id, movement, outboxStore),
   remove: (id: string) => del(id, outboxStore),
-  has: async (id: string) => (await get(id, outboxStore)) !== undefined,
   async markError(id: string, error: string) {
     const current = await get<PendingMovement>(id, outboxStore);
     if (current) await set(id, { ...current, error }, outboxStore);
@@ -75,18 +96,19 @@ export const salesOutbox = {
   },
   add: (sale: PendingSale) => set(sale.id, sale, salesStore),
   remove: (id: string) => del(id, salesStore),
-  has: async (id: string) => (await get(id, salesStore)) !== undefined,
   async markError(id: string, error: string) {
     const current = await get<PendingSale>(id, salesStore);
     if (current) await set(id, { ...current, error }, salesStore);
   },
 };
 
+export type SoldKitComponent = Pick<Product['components'][number], 'productId' | 'quantity'>;
+
 export type CatalogItem = Pick<
   Product,
   'id' | 'name' | 'sku' | 'barcode' | 'unit' | 'currentStock' | 'status' | 'salePrice'
 > &
-  Partial<Pick<Product, 'scaleCode' | 'isKit'>>;
+  Partial<Pick<Product, 'scaleCode' | 'isKit'>> & { components?: SoldKitComponent[] };
 
 const CATALOG_KEY = 'products';
 
@@ -113,14 +135,14 @@ export type CachedCustomer = Pick<Customer, 'id' | 'name' | 'document' | 'phone'
 const CUSTOMERS_KEY = 'customers';
 
 export const customersCache = {
-  save: (items: CachedCustomer[]) => set(CUSTOMERS_KEY, items, catalogStore),
-  all: async () => (await get<CachedCustomer[]>(CUSTOMERS_KEY, catalogStore)) ?? [],
+  save: (ownerId: string, items: CachedCustomer[]) => set(CUSTOMERS_KEY, { ownerId, items }, catalogStore),
   clear: () => del(CUSTOMERS_KEY, catalogStore),
-  async search(term: string, limit = 8): Promise<CachedCustomer[]> {
-    const all = (await get<CachedCustomer[]>(CUSTOMERS_KEY, catalogStore)) ?? [];
+  async search(ownerId: string, term: string, limit = 8): Promise<CachedCustomer[]> {
+    const cached = await get<{ ownerId: string; items: CachedCustomer[] }>(CUSTOMERS_KEY, catalogStore);
+    if (cached?.ownerId !== ownerId) return [];
     const query = term.trim().toLowerCase();
     const digits = term.replace(/\D/g, '');
-    return all
+    return cached.items
       .filter(
         (c) =>
           c.name.toLowerCase().includes(query) ||

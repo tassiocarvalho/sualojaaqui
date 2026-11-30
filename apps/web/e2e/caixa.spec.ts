@@ -23,10 +23,11 @@ const salesCount = async () => Number((await query<{ n: string }>('SELECT count(
 let page: Page;
 
 test.beforeAll(async ({ browser }) => {
-  page = await browser.newPage();
+  const context = await browser.newContext();
+  page = await context.newPage();
 });
 test.afterAll(async () => {
-  await page.close();
+  await page.context().close();
 });
 
 test('a operadora entra com usuário e senha', async () => {
@@ -102,9 +103,33 @@ test('sem internet a venda fica no computador e sobe sozinha quando a conexão v
   expect(await salesCount()).toBe(1);
   await page.unroute('**/api/sales');
 
-  // ...e sobe sozinha no próximo envio automático, sem ninguém pedir.
-  await page.context().setOffline(true);
-  await page.context().setOffline(false);
+  // O próximo envio automático está em curso: outra aba não pode descartar a mesma venda.
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  let sending = false;
+  await page.route('**/api/sales', async (route) => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    sending = true;
+    await hold;
+    await route.continue();
+  });
+  let other: Page | undefined;
+  try {
+    await page.context().setOffline(true);
+    await page.context().setOffline(false);
+    await expect.poll(() => sending).toBe(true);
+    other = await page.context().newPage();
+    await other.goto('/caixa');
+    await other.getByRole('button', { name: /venda\(s\) aguardando envio/i }).click();
+    await other.getByRole('button', { name: 'Descartar venda' }).click();
+    await other.getByRole('button', { name: 'Descartar', exact: true }).click();
+    await expect(other.getByText(/envio está em andamento/i)).toBeVisible();
+    expect(await salesCount()).toBe(1);
+  } finally {
+    release();
+    await other?.close();
+    await page.unroute('**/api/sales');
+  }
   await expect.poll(salesCount, { timeout: 30_000 }).toBe(2);
   await expect.poll(stock).toBe(PRODUCT.stock - 3);
   const [offlineSale] = await query<{ offline: boolean }>('SELECT offline FROM sales ORDER BY "createdAt" DESC LIMIT 1');

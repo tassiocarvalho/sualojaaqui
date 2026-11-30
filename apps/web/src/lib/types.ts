@@ -104,6 +104,8 @@ export interface PurchaseRequest {
   id: string;
   status: PurchaseRequestStatus;
   suggestedQuantity: number;
+  receivedQuantity: number;
+  remainingQuantity: number;
   stockAtRequest: number;
   reorderPoint: number;
   note: string | null;
@@ -209,6 +211,7 @@ export interface MailSettings {
   user: string;
   fromName: string;
   hasPassword: boolean;
+  passwordNeedsReset?: boolean;
   configured: boolean;
 }
 
@@ -249,7 +252,7 @@ export interface MovementsReport {
   rows: ReportRow[];
   stagnant: ReportRow[];
   ruptures: ReportRow[];
-  purchaseRequests: (Omit<PurchaseRequest, 'product' | 'automatic'> & {
+  purchaseRequests: (Omit<PurchaseRequest, 'product' | 'automatic' | 'receivedQuantity' | 'remainingQuantity'> & {
     product: { name: string; sku: string; unit: Unit };
   })[];
 }
@@ -769,6 +772,8 @@ export interface CustomerReceipt {
 }
 
 export interface CustomerStatement {
+  closedPagination: Omit<Paginated<never>, 'items'>;
+  receiptPagination: Omit<Paginated<never>, 'items'>;
   credit: Omit<CreditInfo, 'installments'>;
   /** Todas as em aberto + as 100 mais recentes já pagas ou canceladas. */
   receivables: Receivable[];

@@ -2,7 +2,7 @@
  * Fluxo de caixa — domínio puro, dinheiro em centavos.
  *
  *  - Venda no cartão entra na conta no dia da venda + prazo de recebimento da forma, já sem a taxa.
- *  - Até hoje é "realizado"; depois de hoje é "previsto" (cartões a receber, fiado e contas a vencer).
+ *  - Contas e parcelas em aberto são previstas, inclusive no dia do vencimento.
  *  - Saldo acumulado: soma das entradas menos as saídas, dia a dia, a partir do início do período.
  */
 
@@ -13,6 +13,7 @@ export interface FlowEvent {
   cents: number;
   direction: 'IN' | 'OUT';
   category: string;
+  pending?: boolean;
 }
 
 export interface FlowDay {
@@ -48,7 +49,7 @@ export function buildCashFlow(events: FlowEvent[], from: string, to: string, tod
   for (const event of events) {
     const entry = days.get(event.date);
     if (!entry || event.cents <= 0) continue;
-    const projected = event.date > today;
+    const projected = event.pending || event.date > today;
     if (event.direction === 'IN') {
       if (projected) entry.inP += event.cents;
       else entry.inR += event.cents;

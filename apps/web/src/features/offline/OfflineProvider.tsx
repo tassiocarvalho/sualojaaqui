@@ -4,8 +4,9 @@ import { toast } from 'sonner';
 import { ApiError, errorMessage, http, isCanceled, isNetworkError } from '@/lib/api';
 import type { Product } from '@/lib/types';
 import { useAuth } from '../auth/AuthProvider';
-import { downloadAll, mergeById } from './download-all';
-import { catalog, outbox, salesOutbox, type PendingMovement, type PendingSale } from './offline-store';
+import type { DiscardResult } from './discard-result';
+import { downloadAll } from './download-all';
+import { catalog, outbox, salesOutbox, withQueueLock, type PendingMovement, type PendingSale } from './offline-store';
 
 interface OfflineContextValue {
   online: boolean;
@@ -16,10 +17,10 @@ interface OfflineContextValue {
   enqueue: (movement: PendingMovement) => Promise<void>;
   enqueueSale: (sale: PendingSale) => Promise<void>;
   /** retryFailed: tenta de novo também o que deu erro antes (envio pedido pelo usuário). */
-  sync: (options?: { retryFailed?: boolean }) => Promise<void>;
-  /** false: não descartou porque o envio está em andamento. */
-  discard: (id: string) => Promise<boolean>;
-  discardSale: (id: string) => Promise<boolean>;
+  sync: (options?: { retryFailed?: boolean; confirmLegacyOperator?: boolean }) => Promise<void>;
+  /** Descarta da fila depois de conferir no servidor se o registro já foi gravado (ver discard-result.ts). */
+  discard: (id: string) => Promise<DiscardResult>;
+  discardSale: (id: string) => Promise<DiscardResult>;
   /** Atualiza a cópia local dos produtos (preços e saldos) usada sem internet. */
   refreshCatalog: () => Promise<void>;
 }
@@ -46,6 +47,16 @@ type PendingJob =
   | { kind: 'sale'; id: string; occurredAt: string; error?: string; sale: PendingSale }
   | { kind: 'movement'; id: string; occurredAt: string; error?: string; item: PendingMovement };
 
+function jobResources(job: PendingJob) {
+  if (job.kind === 'movement') return [job.item.payload.productId];
+  const { items, customerId, payments } = job.sale.payload;
+  return [
+    ...items.flatMap((item) => [item.productId, ...(item.kitComponents ?? []).map((component) => component.productId)]),
+    ...(customerId ? [customerId] : []),
+    ...payments.flatMap((payment) => payment.storeCreditId ? [payment.storeCreditId] : []),
+  ];
+}
+
 /** Vendas e movimentações juntas, da mais antiga para a mais nova. */
 async function pendingJobs(): Promise<PendingJob[]> {
   const [sales, movements] = await Promise.all([salesOutbox.list(), outbox.list()]);
@@ -57,11 +68,12 @@ async function pendingJobs(): Promise<PendingJob[]> {
 
 /** Baixa o catálogo completo de produtos para consulta offline. */
 async function refreshCatalogFromApi() {
-  const { items, complete } = await downloadAll<Product>('/products');
-  const fresh = items.map(({ id, name, sku, barcode, unit, currentStock, status, salePrice, scaleCode, isKit }) => ({
+  const items = await downloadAll<Product>('/products');
+  const fresh = items.map(({ id, name, sku, barcode, unit, currentStock, status, salePrice, scaleCode, isKit, components }) => ({
     id, name, sku, barcode, unit, currentStock, status, salePrice, scaleCode, isKit,
+    components: components.map(({ productId, quantity }) => ({ productId, quantity })),
   }));
-  await catalog.save(complete ? fresh : mergeById(await catalog.all(), fresh));
+  await catalog.save(fresh);
 }
 
 /**
@@ -76,6 +88,7 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
   const [pendingSales, setPendingSales] = useState<PendingSale[]>([]);
   const [syncing, setSyncing] = useState(false);
   const syncingRef = useRef(false);
+  const channel = useRef<BroadcastChannel | null>(null);
 
   const reload = useCallback(async () => {
     const [movements, sales] = await Promise.all([outbox.list(), salesOutbox.list()]);
@@ -83,7 +96,20 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
     setPendingSales(sales);
   }, []);
 
-  const sync = useCallback(async ({ retryFailed = false }: { retryFailed?: boolean } = {}) => {
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const updates = new BroadcastChannel('sualojaaqui-offline-queue');
+    channel.current = updates;
+    updates.onmessage = () => void reload().catch(() => undefined);
+    return () => {
+      channel.current = null;
+      updates.close();
+    };
+  }, [reload]);
+
+  const sync = useCallback(async ({
+    retryFailed = false, confirmLegacyOperator = false,
+  }: { retryFailed?: boolean; confirmLegacyOperator?: boolean } = {}) => {
     // Só envia com a conta liberada (termo aceito e senha definitiva).
     if (syncingRef.current || !user || user.mustChangePassword || !user.termsAccepted) return;
     syncingRef.current = true;
@@ -91,37 +117,55 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
     let sent = 0;
     let salesSent = 0;
     try {
-      // Uma fila só, na ordem em que as coisas aconteceram no balcão: uma entrada registrada antes de
-      // uma venda chega antes dela (o saldo e a reposição automática seguem a mesma história).
-      for (const job of await pendingJobs()) {
-        if (job.error && !retryFailed) continue; // erro de negócio: aguarda a decisão do usuário
-        // Descartado depois que a lista foi lida: não envia.
-        if (!(await (job.kind === 'sale' ? salesOutbox.has(job.id) : outbox.has(job.id)))) continue;
-        try {
-          if (job.kind === 'sale') {
-            await http.post('/sales', { ...job.sale.payload, offline: true }, {
-              silent: true,
-              headers: job.sale.authorizationToken ? { 'X-Supervisor-Token': job.sale.authorizationToken } : undefined,
-            });
-            await salesOutbox.remove(job.id);
-            salesSent++;
-          } else {
-            await http.post(`/stock/${job.item.kind}`, job.item.payload);
-            await outbox.remove(job.id);
-            sent++;
+      const acquired = await withQueueLock(async () => {
+        const blocked = new Set<string>();
+        for (const job of await pendingJobs()) {
+          const resources = jobResources(job);
+          const record = job.kind === 'sale' ? job.sale : job.item;
+          const hasProof = job.kind === 'sale' && Boolean(job.sale.payload.operatorToken);
+          const wrongOperator = !hasProof && record.operatorId && record.operatorId !== user.id;
+          const needsConfirmation = !hasProof && !record.operatorId && !confirmLegacyOperator;
+          if (wrongOperator || needsConfirmation || (job.error && !retryFailed) || resources.some((id) => blocked.has(id))) {
+            resources.forEach((id) => blocked.add(id));
+            continue;
           }
-        } catch (error) {
-          // Falha passageira (rede, servidor ocupado ou fora do ar): para aqui, sem marcar erro, e o
-          // próximo ciclo tenta de novo a partir deste item — a ordem é mantida.
-          if (isTransient(error) || isCanceled(error) || isPendingAccountStep(error)) break;
-          const message = errorMessage(error);
-          await (job.kind === 'sale' ? salesOutbox.markError(job.id, message) : outbox.markError(job.id, message));
+          const store = job.kind === 'sale' ? salesOutbox : outbox;
+          const expectedOperatorId = record.operatorId ?? user.id;
+          try {
+            if (job.kind === 'sale') {
+              await http.post('/sales', {
+                ...job.sale.payload,
+                offline: true,
+                expectedOperatorId: record.operatorId ?? (hasProof ? undefined : user.id),
+              }, {
+                silent: !retryFailed || expectedOperatorId !== user.id,
+                headers: job.sale.authorizationToken ? { 'X-Supervisor-Token': job.sale.authorizationToken } : undefined,
+              });
+              salesSent++;
+            } else {
+              await http.post(`/stock/${job.item.kind}`, { ...job.item.payload, expectedOperatorId }, { silent: !retryFailed });
+              sent++;
+            }
+            await store.remove(job.id);
+            channel.current?.postMessage(null);
+          } catch (error) {
+            // Falhas de conexão, limite ou sessão afetam toda a fila.
+            if (isNetworkError(error) || isPendingAccountStep(error) || (error instanceof ApiError && error.status === 429)) break;
+            resources.forEach((id) => blocked.add(id));
+            if (!isTransient(error) && !isCanceled(error)) {
+              await store.markError(job.id, errorMessage(error));
+              channel.current?.postMessage(null);
+            }
+          }
         }
-      }
+      });
+      if (!acquired && retryFailed) toast.info('O envio já está em andamento em outra aba.');
+    } catch (error) {
+      toast.error('Não foi possível acessar a fila local', { description: errorMessage(error) });
     } finally {
       syncingRef.current = false;
       setSyncing(false);
-      await reload();
+      await reload().catch(() => undefined);
     }
     if (salesSent > 0) toast.success(`${salesSent} venda(s) feita(s) sem internet foram enviadas`);
     if (sent > 0) toast.success(`${sent} movimentação(ões) registrada(s) offline foram enviadas`);
@@ -144,7 +188,7 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!user) return;
-    void reload().then(() => sync());
+    void sync();
     if (user.permissions.includes('product:read')) void refreshCatalogFromApi().catch(() => undefined);
 
     const timer = setInterval(() => {
@@ -156,7 +200,8 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
   const enqueue = useCallback(
     async (movement: PendingMovement) => {
       await outbox.add(movement);
-      await reload();
+      channel.current?.postMessage(null);
+      await reload().catch(() => undefined);
     },
     [reload],
   );
@@ -164,36 +209,46 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
   const enqueueSale = useCallback(
     async (sale: PendingSale) => {
       await salesOutbox.add(sale);
-      await reload();
+      channel.current?.postMessage(null);
+      await reload().catch(() => undefined);
     },
     [reload],
   );
 
   /**
-   * Durante o envio, nada é descartado: o item pode estar a caminho do servidor (e ser gravado lá)
-   * mesmo apagado deste aparelho. Devolve false quando não descartou.
+   * Descarta um registro da fila. Durante o envio (nesta ou em outra aba), nada é descartado. Antes de
+   * apagar, pergunta ao servidor se o registro já foi gravado: um envio que ficou sem resposta pode ter
+   * chegado lá. Sem conexão não há como conferir, e o descarte espera a internet voltar.
    */
-  const discardSale = useCallback(
-    async (id: string) => {
-      if (syncingRef.current) return false;
-      await salesOutbox.remove(id);
-      await reload();
-      return true;
+  const discardFrom = useCallback(
+    async (store: typeof salesOutbox | typeof outbox, id: string, statusPath: string): Promise<DiscardResult> => {
+      if (syncingRef.current) return { outcome: 'busy' };
+      let result: DiscardResult = { outcome: 'busy' };
+      const acquired = await withQueueLock(async () => {
+        let status: { recorded: boolean; number?: number | null };
+        try {
+          status = await http.get(statusPath);
+        } catch (error) {
+          if (isNetworkError(error)) {
+            result = { outcome: 'offline' };
+            return;
+          }
+          throw error;
+        }
+        await store.remove(id);
+        channel.current?.postMessage(null);
+        await reload();
+        result = status.recorded ? { outcome: 'recorded', number: status.number ?? null } : { outcome: 'discarded' };
+      });
+      return acquired ? result : { outcome: 'busy' };
     },
     [reload],
   );
+
+  const discardSale = useCallback((id: string) => discardFrom(salesOutbox, id, `/sales/${id}/status`), [discardFrom]);
+  const discard = useCallback((id: string) => discardFrom(outbox, id, `/stock/movements/${id}/status`), [discardFrom]);
 
   const refreshCatalog = useCallback(() => refreshCatalogFromApi(), []);
-
-  const discard = useCallback(
-    async (id: string) => {
-      if (syncingRef.current) return false;
-      await outbox.remove(id);
-      await reload();
-      return true;
-    },
-    [reload],
-  );
 
   const value = useMemo(
     () => ({ online, pending, pendingSales, syncing, enqueue, enqueueSale, sync, discard, discardSale, refreshCatalog }),

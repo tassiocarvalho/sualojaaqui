@@ -96,7 +96,12 @@ export class MailService implements OnApplicationBootstrap {
   /** Configuração para a tela do administrador (sem a senha). */
   async view() {
     const { passwordEncrypted, password, ...rest } = await this.load();
-    return { ...rest, hasPassword: Boolean(passwordEncrypted), configured: Boolean(rest.host && rest.user && password) };
+    return {
+      ...rest,
+      hasPassword: Boolean(password),
+      passwordNeedsReset: Boolean(passwordEncrypted && !password),
+      configured: Boolean(rest.host && rest.user && password),
+    };
   }
 
   async isConfigured() {

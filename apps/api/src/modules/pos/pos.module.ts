@@ -135,6 +135,16 @@ class SalesController {
     return this.reports.report(query);
   }
 
+  /**
+   * A venda com este id já está gravada? O caixa confere antes de descartar da fila offline uma venda
+   * cujo envio ficou sem resposta (o servidor pode ter gravado). Só responde sim/não e o número.
+   */
+  @Get(':id/status')
+  @RequirePermissions(Permission.POS_SELL)
+  status(@Param('id', ParseUUIDPipe) id: string) {
+    return this.sales.status(id);
+  }
+
   @Get(':id')
   @RequirePermissions(Permission.POS_SELL)
   findOne(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser) {

@@ -16,6 +16,9 @@ async function finalizeInvoice(productId: string, quantity: number) {
   expect(draft.status, JSON.stringify(draft.body)).toBe(201);
   const finalized = await admin.post(`/purchase-invoices/${draft.body.id}/finalize`);
   expect(finalized.status, JSON.stringify(finalized.body)).toBe(200);
+  const retried = await admin.post(`/purchase-invoices/${draft.body.id}/finalize`);
+  expect(retried.status, JSON.stringify(retried.body)).toBe(200);
+  expect(retried.body.id).toBe(finalized.body.id);
 }
 
 describe('solicitação de pedido e entrega', () => {
@@ -28,6 +31,8 @@ describe('solicitação de pedido e entrega', () => {
 
     await finalizeInvoice(product.id, 4);
     expect(await status()).toBe('ORDERED'); // chegaram 4 de 10: continua na lista do que falta
+    const list = await admin.get('/purchase-requests?status=ORDERED');
+    expect(list.body.items).toContainEqual(expect.objectContaining({ id: created.body.id, receivedQuantity: 4, remainingQuantity: 6 }));
 
     await finalizeInvoice(product.id, 6);
     expect(await status()).toBe('RECEIVED'); // 4 + 6 = 10
