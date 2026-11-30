@@ -342,12 +342,20 @@ export class InvoicesService {
             })),
           });
         }
-        return { number: invoice.number, totalCents, items: invoice.items.length };
+        // Último passo: o lançamento e o registro dele na auditoria são gravados juntos (ou nenhum).
+        return this.audit.logInTransaction(tx, {
+          userId: user.id,
+          action: 'invoice.finalize',
+          entity: 'invoice',
+          entityId: id,
+          details: { number: invoice.number, total: fromCents(totalCents), items: invoice.items.length },
+          ip,
+        });
       },
       { maxWait: 10_000, timeout: 60_000 },
     );
 
-    await this.log(user, ip, 'invoice.finalize', id, { number: done.number, total: fromCents(done.totalCents), items: done.items });
+    this.audit.anchor(done);
     return this.findOne(id);
   }
 

@@ -95,33 +95,52 @@ export class AuditService implements OnModuleInit {
     }
   }
 
+  /**
+   * Registro de operação administrativa (login, cadastros, configurações), gravado depois dela:
+   * se a auditoria falhar, a operação já feita continua valendo e a falha vai para o log.
+   */
   async log(entry: AuditEntry): Promise<void> {
     try {
-      const { seq, hash } = await this.prisma.$transaction(async (tx) => {
-        // Um elo por vez: duas gravações simultâneas não podem apontar para o mesmo anterior.
-        await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(${CHAIN_LOCK})`);
-        let last = await tx.auditLog.findFirst({
-          where: { seq: { not: null } },
-          orderBy: { seq: 'desc' },
-          select: { seq: true, hash: true },
-        });
-        if (!last) {
-          // Cadeia nova: o primeiro elo fixa a quantidade de registros antigos. Um registro sem elo
-          // inserido depois (direto no banco) muda essa conta e aparece na conferência.
-          const legacyCount = await tx.auditLog.count({ where: { seq: null } });
-          last = await this.append(tx, null, {
-            action: CHAIN_START_ACTION,
-            entity: 'audit',
-            details: { legacyCount },
-          });
-        }
-        return this.append(tx, last, entry);
-      });
-      this.writeAnchor(seq, hash);
+      this.anchor(await this.prisma.$transaction((tx) => this.logInTransaction(tx, entry)));
     } catch (error) {
-      // A auditoria nunca deve derrubar a operação principal.
       this.logger.error(`Falha ao registrar auditoria (${entry.action})`, error as Error);
     }
+  }
+
+  /**
+   * Registro gravado na mesma transação da operação (venda, devolução, caixa, fiado, nota, contas):
+   * ou os dois ficam gravados, ou nenhum — não existe operação de dinheiro ou estoque sem o seu registro.
+   *
+   * Chame como o ÚLTIMO passo da transação: a trava da cadeia (um elo por vez) fica com ela até o fim,
+   * e pegá-la depois de todas as travas de negócio é o que impede deadlock (ver common/prisma/locks.ts).
+   * Depois do commit, passe o resultado para `anchor`.
+   */
+  async logInTransaction(tx: Prisma.TransactionClient, ...entries: AuditEntry[]): Promise<{ seq: number; hash: string }> {
+    // Um elo por vez: duas gravações simultâneas não podem apontar para o mesmo anterior.
+    await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(${CHAIN_LOCK})`);
+    let last = await tx.auditLog.findFirst({
+      where: { seq: { not: null } },
+      orderBy: { seq: 'desc' },
+      select: { seq: true, hash: true },
+    });
+    if (!last) {
+      // Cadeia nova: o primeiro elo fixa a quantidade de registros antigos. Um registro sem elo
+      // inserido depois (direto no banco) muda essa conta e aparece na conferência.
+      const legacyCount = await tx.auditLog.count({ where: { seq: null } });
+      last = await this.append(tx, null, {
+        action: CHAIN_START_ACTION,
+        entity: 'audit',
+        details: { legacyCount },
+      });
+    }
+    let link = last as { seq: number; hash: string };
+    for (const entry of entries) link = await this.append(tx, link, entry);
+    return link;
+  }
+
+  /** Atualiza a âncora fora do banco com o último elo — só depois do commit (senão apontaria para um elo desfeito). */
+  anchor(link: { seq: number; hash: string } | null | undefined) {
+    if (link) this.writeAnchor(link.seq, link.hash);
   }
 
   private async append(

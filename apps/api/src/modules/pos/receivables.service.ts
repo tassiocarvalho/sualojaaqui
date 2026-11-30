@@ -5,7 +5,7 @@ import { Permission } from '../../common/auth/permissions';
 import { toNumber } from '../../common/decimal';
 import { AppException, badRequest, ErrorCode, notFound } from '../../common/errors';
 import { Paginated, toSkipTake } from '../../common/pagination';
-import { lockCashSession, lockCustomer, transactionWithRetry } from '../../common/prisma/locks';
+import { lockCashSession, lockCustomer, POS_TRANSACTION, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { addDays, dateOnly, isoDate, todayIso } from '../finance/dates';
@@ -253,9 +253,9 @@ export class ReceivablesService {
     if (receivedCents < amountCents) throw badRequest('O valor entregue é menor que o valor a receber');
     if (receivedCents > amountCents && !method.allowsChange) throw badRequest('Troco só pode ser dado em dinheiro');
 
-    let receipt: ReceiptRow;
+    let result: { receipt: ReceiptRow; open: number; link: { seq: number; hash: string } };
     try {
-      receipt = await this.receiveInTransaction(dto, user, session.id, method, amountCents, receivedCents);
+      result = await this.receiveInTransaction(dto, user, ip, session.id, method, amountCents, receivedCents);
     } catch (error) {
       // O mesmo recebimento enviado duas vezes ao mesmo tempo (clique duplo): devolve o que foi gravado.
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
@@ -265,21 +265,14 @@ export class ReceivablesService {
       throw error;
     }
 
-    const info = await this.creditInfo(dto.customerId);
-    await this.audit.log({
-      userId: user.id,
-      action: 'credit.receive',
-      entity: 'customer',
-      entityId: dto.customerId,
-      details: { number: receipt.number, amount: fromCents(amountCents), method: method.name, balanceAfter: info.open },
-      ip,
-    });
-    return toReceiptView(receipt, info.open);
+    this.audit.anchor(result.link);
+    return toReceiptView(result.receipt, result.open);
   }
 
   private receiveInTransaction(
     dto: CreateReceiptDto,
     user: AuthUser,
+    ip: string,
     sessionId: string,
     method: { id: string; name: string; kind: PaymentKind },
     amountCents: number,
@@ -333,7 +326,18 @@ export class ReceivablesService {
         });
         if (count === 0) throw badRequest('O fiado deste cliente mudou durante o recebimento. Tente de novo.');
       }
-      return tx.customerReceipt.findUniqueOrThrow({ where: { id: created.id }, include: receiptInclude });
+      const receipt = await tx.customerReceipt.findUniqueOrThrow({ where: { id: created.id }, include: receiptInclude });
+      const info = await this.creditInfo(dto.customerId, tx);
+      // Último passo: o recebimento e o registro dele na auditoria são gravados juntos (ou nenhum).
+      const link = await this.audit.logInTransaction(tx, {
+        userId: user.id,
+        action: 'credit.receive',
+        entity: 'customer',
+        entityId: dto.customerId,
+        details: { number: receipt.number, amount: fromCents(amountCents), method: method.name, balanceAfter: info.open },
+        ip,
+      });
+      return { receipt, open: info.open, link };
     });
   }
 
@@ -425,20 +429,23 @@ export class ReceivablesService {
     if (!row) throw notFound('Conta a receber');
     if (row.status !== ReceivableStatus.OPEN) throw badRequest('Esta parcela não está em aberto');
     const paid = toNumber(row.paidAmount);
-    // Trava otimista: se um recebimento mexeu na parcela entre a leitura e aqui, nada é alterado.
-    const { count } = await this.prisma.receivable.updateMany({
-      where: { id, status: ReceivableStatus.OPEN, paidAmount: row.paidAmount, amount: row.amount },
-      data: paid > 0 ? { amount: paid, status: ReceivableStatus.PAID, paidAt: new Date() } : { status: ReceivableStatus.CANCELED, canceledAt: new Date() },
-    });
-    if (count === 0) throw badRequest('Esta parcela mudou enquanto você cancelava (recebimento ou devolução). Confira e tente de novo.');
-    await this.audit.log({
-      userId: user.id,
-      action: 'credit.cancel',
-      entity: 'customer',
-      entityId: row.customerId,
-      details: { receivableId: id, balance: fromCents(toCents(toNumber(row.amount)) - toCents(paid)), reason },
-      ip,
-    });
+    const link = await this.prisma.$transaction(async (tx) => {
+      // Trava otimista: se um recebimento mexeu na parcela entre a leitura e aqui, nada é alterado.
+      const { count } = await tx.receivable.updateMany({
+        where: { id, status: ReceivableStatus.OPEN, paidAmount: row.paidAmount, amount: row.amount },
+        data: paid > 0 ? { amount: paid, status: ReceivableStatus.PAID, paidAt: new Date() } : { status: ReceivableStatus.CANCELED, canceledAt: new Date() },
+      });
+      if (count === 0) throw badRequest('Esta parcela mudou enquanto você cancelava (recebimento ou devolução). Confira e tente de novo.');
+      return this.audit.logInTransaction(tx, {
+        userId: user.id,
+        action: 'credit.cancel',
+        entity: 'customer',
+        entityId: row.customerId,
+        details: { receivableId: id, balance: fromCents(toCents(toNumber(row.amount)) - toCents(paid)), reason },
+        ip,
+      });
+    }, POS_TRANSACTION);
+    this.audit.anchor(link);
     const updated = await this.prisma.receivable.findUniqueOrThrow({ where: { id }, include: receivableInclude });
     return toReceivableView(updated);
   }

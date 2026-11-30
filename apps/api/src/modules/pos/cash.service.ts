@@ -6,7 +6,7 @@ import { toNumber } from '../../common/decimal';
 import { AppException, badRequest, ErrorCode, notFound } from '../../common/errors';
 import { toJson } from '../../common/json';
 import { Paginated, toSkipTake } from '../../common/pagination';
-import { lockCashSession, transactionWithRetry } from '../../common/prisma/locks';
+import { lockCashSession, POS_TRANSACTION, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { cashDifference, CashSummary, normalizeCashSummary, summarizeCashSession } from './domain/cash-summary';
@@ -55,10 +55,24 @@ export class CashService {
 
     let session: SessionWithRelations;
     try {
-      session = await this.prisma.cashSession.create({
-        data: { terminal: dto.terminal, openingAmount: dto.openingAmount, openedById: user.id },
-        include: sessionInclude,
-      });
+      // O caixa e o registro da abertura na auditoria são gravados juntos (ou nenhum).
+      const opened = await this.prisma.$transaction(async (tx) => {
+        const created = await tx.cashSession.create({
+          data: { terminal: dto.terminal, openingAmount: dto.openingAmount, openedById: user.id },
+          include: sessionInclude,
+        });
+        const link = await this.audit.logInTransaction(tx, {
+          userId: user.id,
+          action: 'cash.open',
+          entity: 'cash',
+          entityId: created.id,
+          details: { terminal: dto.terminal, openingAmount: dto.openingAmount },
+          ip,
+        });
+        return { created, link };
+      }, POS_TRANSACTION);
+      this.audit.anchor(opened.link);
+      session = opened.created;
     } catch (error) {
       // Dois cliques simultâneos: o índice único do banco barra o segundo.
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
@@ -66,15 +80,6 @@ export class CashService {
       }
       throw error;
     }
-
-    await this.audit.log({
-      userId: user.id,
-      action: 'cash.open',
-      entity: 'cash',
-      entityId: session.id,
-      details: { terminal: dto.terminal, openingAmount: dto.openingAmount },
-      ip,
-    });
     return this.toView(session, await this.summarize(session));
   }
 
@@ -95,21 +100,23 @@ export class CashService {
           throw badRequest(`Sangria maior que o dinheiro esperado na gaveta (${expectedCash.toFixed(2).replace('.', ',')})`);
         }
       }
-      return tx.cashMovement.create({
+      const created = await tx.cashMovement.create({
         data: { sessionId, type: dto.type, amount: dto.amount, reason: dto.reason, userId: user.id, authorizedById },
         include: { user: { select: { id: true, name: true } }, authorizedBy: { select: { id: true, name: true } } },
       });
+      const link = await this.audit.logInTransaction(tx, {
+        userId: user.id,
+        action: dto.type === CashMovementType.WITHDRAWAL ? 'cash.withdrawal' : 'cash.supply',
+        entity: 'cash',
+        entityId: sessionId,
+        details: { amount: dto.amount, reason: dto.reason, authorizedById },
+        ip,
+      });
+      return { created, link };
     });
 
-    await this.audit.log({
-      userId: user.id,
-      action: dto.type === CashMovementType.WITHDRAWAL ? 'cash.withdrawal' : 'cash.supply',
-      entity: 'cash',
-      entityId: sessionId,
-      details: { amount: dto.amount, reason: dto.reason, authorizedById },
-      ip,
-    });
-    return { ...movement, amount: toNumber(movement.amount), terminal: session.terminal };
+    this.audit.anchor(movement.link);
+    return { ...movement.created, amount: toNumber(movement.created.amount), terminal: session.terminal };
   }
 
   /** Fecha o turno: congela o resumo e a diferença entre o dinheiro contado e o esperado. */
@@ -119,7 +126,7 @@ export class CashService {
     // Trava exclusiva: o fechamento espera as vendas, sangrias e recebimentos em andamento terminarem
     // e só então soma o turno. O que chegar depois encontra o caixa fechado e é recusado —
     // nada fica gravado num caixa que já foi conferido.
-    const { summary, difference } = await transactionWithRetry(this.prisma, async (tx) => {
+    const { link } = await transactionWithRetry(this.prisma, async (tx) => {
       if ((await lockCashSession(tx, sessionId, 'exclusive')) !== CashSessionStatus.OPEN) throw cashClosed();
       const summary = await this.summarize(session, tx);
       const difference = cashDifference(dto.countedCash, summary.expectedCash);
@@ -136,17 +143,19 @@ export class CashService {
           closingNote: dto.note,
         },
       });
-      return { summary, difference };
+      // O fechamento e o registro dele na auditoria são gravados juntos (ou nenhum).
+      const link = await this.audit.logInTransaction(tx, {
+        userId: user.id,
+        action: 'cash.close',
+        entity: 'cash',
+        entityId: sessionId,
+        details: { terminal: session.terminal, expectedCash: summary.expectedCash, countedCash: dto.countedCash, difference },
+        ip,
+      });
+      return { link };
     });
 
-    await this.audit.log({
-      userId: user.id,
-      action: 'cash.close',
-      entity: 'cash',
-      entityId: sessionId,
-      details: { terminal: session.terminal, expectedCash: summary.expectedCash, countedCash: dto.countedCash, difference },
-      ip,
-    });
+    this.audit.anchor(link);
     return this.report(sessionId, user);
   }
 

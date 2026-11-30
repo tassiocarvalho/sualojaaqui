@@ -191,7 +191,7 @@ export class ReturnsService {
     }
 
     const note = `Devolução da venda nº ${sale.number}`;
-    let result: { row: ReturnRow; created: boolean };
+    let result: { row: ReturnRow; created: boolean; link?: { seq: number; hash: string } };
     try {
       // Ordem das travas: caixa → venda → vale/parcelas → produtos (ver common/prisma/locks.ts).
       result = await transactionWithRetry(this.prisma, async (tx) => {
@@ -284,7 +284,27 @@ export class ReturnsService {
           coverageDays: settings.orderCoverageDays,
           allowTrashed: true,
         });
-        return { row: await tx.saleReturn.findUniqueOrThrow({ where: { id: saleReturn.id }, include: returnInclude }), created: true };
+        const row = await tx.saleReturn.findUniqueOrThrow({ where: { id: saleReturn.id }, include: returnInclude });
+        const view = toReturnView(row);
+        // Último passo: a devolução e o registro dela na auditoria são gravados juntos (ou nenhum).
+        const link = await this.audit.logInTransaction(tx, {
+          userId: user.id,
+          action: 'sale.return',
+          entity: 'sale',
+          entityId: sale.id,
+          details: {
+            saleNumber: sale.number,
+            returnNumber: view.number,
+            total: view.total,
+            refundMethod: dto.refundMethod,
+            reason: dto.reason,
+            late,
+            authorizedById,
+            voucher: view.storeCredit?.code ?? null,
+          },
+          ip,
+        });
+        return { row, created: true, link };
       });
     } catch (error) {
       // A mesma devolução chegou duas vezes ao mesmo tempo: devolve a que foi gravada.
@@ -294,27 +314,8 @@ export class ReturnsService {
       }
       throw error;
     }
-    if (!result.created) return toReturnView(result.row);
-
-    const view = toReturnView(result.row);
-    await this.audit.log({
-      userId: user.id,
-      action: 'sale.return',
-      entity: 'sale',
-      entityId: sale.id,
-      details: {
-        saleNumber: sale.number,
-        returnNumber: view.number,
-        total: view.total,
-        refundMethod: dto.refundMethod,
-        reason: dto.reason,
-        late,
-        authorizedById,
-        voucher: view.storeCredit?.code ?? null,
-      },
-      ip,
-    });
-    return view;
+    this.audit.anchor(result.link);
+    return toReturnView(result.row);
   }
 
   async findOne(id: string) {

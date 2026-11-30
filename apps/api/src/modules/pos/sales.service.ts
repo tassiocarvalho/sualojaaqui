@@ -12,7 +12,7 @@ import { toJson } from '../../common/json';
 import { Paginated, toSkipTake } from '../../common/pagination';
 import { compareIds, lockCashSession, lockCustomer, lockSale, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
-import { AuditService } from '../audit/audit.service';
+import { type AuditEntry, AuditService } from '../audit/audit.service';
 import { SettingsService } from '../settings/settings.service';
 import { StockService } from '../stock/stock.service';
 import { calculateSale, fromCents, SaleRuleError, settlePayments } from './domain/sale-calculator';
@@ -224,7 +224,20 @@ export class SalesService {
           lines.map((line) => ({ ...line, type: MovementType.OUT_SALE, source: MovementSource.PDV, userId: operator.id, occurredAt: dto.occurredAt })),
           { allowNegative, coverageDays: settings.orderCoverageDays, allowTrashed: offline },
         );
-        return { row: await tx.sale.findUniqueOrThrow({ where: { id: created.id }, include: saleInclude }), creditAuthorizedById, afterClose };
+        const view = toSaleView(await tx.sale.findUniqueOrThrow({ where: { id: created.id }, include: saleInclude }));
+        // Último passo: a venda e o registro dela na auditoria são gravados juntos (ou nenhum).
+        const entries = this.saleAuditEntries(view, dto, divergences, user, ip, { operator, proof, afterClose, sessionId: session.id });
+        if (creditAuthorizedById) {
+          entries.push({
+            userId: user.id,
+            action: 'sale.credit-override',
+            entity: 'sale',
+            entityId: view.id,
+            details: { number: view.number, amount: fromCents(onAccountCents), authorizedById: creditAuthorizedById },
+            ip,
+          });
+        }
+        return { view, link: await this.audit.logInTransaction(tx, ...entries) };
       });
     } catch (error) {
       // A mesma venda chegou duas vezes ao mesmo tempo (reenvio offline): devolve a que foi gravada.
@@ -235,20 +248,8 @@ export class SalesService {
       throw error;
     }
 
-    const view = toSaleView(result.row);
-    const { creditAuthorizedById, afterClose } = result;
-    await this.auditSale(view, dto, divergences, user, ip, { operator, proof, afterClose, sessionId: session.id });
-    if (creditAuthorizedById) {
-      await this.audit.log({
-        userId: user.id,
-        action: 'sale.credit-override',
-        entity: 'sale',
-        entityId: view.id,
-        details: { number: view.number, amount: fromCents(onAccountCents), authorizedById: creditAuthorizedById },
-        ip,
-      });
-    }
-    return { sale: view, duplicated: false };
+    this.audit.anchor(result.link);
+    return { sale: result.view, duplicated: false };
   }
 
   /** Cancela uma venda do turno aberto e devolve os itens ao estoque. */
@@ -304,18 +305,20 @@ export class SalesService {
         ),
         { allowNegative: true, coverageDays: settings.orderCoverageDays, allowTrashed: true },
       );
-      return tx.sale.findUniqueOrThrow({ where: { id }, include: saleInclude });
+      const row = await tx.sale.findUniqueOrThrow({ where: { id }, include: saleInclude });
+      const link = await this.audit.logInTransaction(tx, {
+        userId: user.id,
+        action: 'sale.cancel',
+        entity: 'sale',
+        entityId: id,
+        details: { number: sale.number, total: toNumber(sale.total), reason: dto.reason, authorizedById },
+        ip,
+      });
+      return { row, link };
     });
 
-    await this.audit.log({
-      userId: user.id,
-      action: 'sale.cancel',
-      entity: 'sale',
-      entityId: id,
-      details: { number: sale.number, total: toNumber(sale.total), reason: dto.reason, authorizedById },
-      ip,
-    });
-    return toSaleView(updated);
+    this.audit.anchor(updated.link);
+    return toSaleView(updated.row);
   }
 
   async list(query: ListSalesQueryDto, user: AuthUser): Promise<Paginated<SaleView>> {
@@ -498,29 +501,32 @@ export class SalesService {
     };
   }
 
-  private async auditSale(
+  /** Registros da venda na auditoria (gravados na transação da própria venda). */
+  private saleAuditEntries(
     sale: SaleView,
     dto: CreateSaleDto,
     divergences: { productId: string; name: string; charged: number; registered: number }[],
     user: AuthUser,
     ip: string,
     origin: { operator: AuthUser; proof: OperatorProof; afterClose: boolean; sessionId: string },
-  ) {
+  ): AuditEntry[] {
     // Quem registrou foi o operador; quem enviou (sincronização offline) pode ser outra pessoa.
     const base = { userId: origin.operator.id, entity: 'sale', entityId: sale.id, ip };
-    await this.audit.log({
-      ...base,
-      action: 'sale.create',
-      details: {
-        number: sale.number,
-        total: sale.total,
-        offline: sale.offline,
-        ...(origin.operator.id !== user.id && { sentById: user.id }),
-        ...(origin.proof === 'expired' && { operatorProof: 'vencido: venda no nome de quem enviou' }),
+    const entries: AuditEntry[] = [
+      {
+        ...base,
+        action: 'sale.create',
+        details: {
+          number: sale.number,
+          total: sale.total,
+          offline: sale.offline,
+          ...(origin.operator.id !== user.id && { sentById: user.id }),
+          ...(origin.proof === 'expired' && { operatorProof: 'vencido: venda no nome de quem enviou' }),
+        },
       },
-    });
+    ];
     if (origin.afterClose) {
-      await this.audit.log({
+      entries.push({
         ...base,
         action: 'sale.after-close',
         details: { number: sale.number, total: sale.total, sessionId: origin.sessionId, sentById: user.id },
@@ -528,25 +534,14 @@ export class SalesService {
     }
     const discount = sale.itemsDiscount + sale.orderDiscount;
     if (discount > 0) {
-      await this.audit.log({
-        ...base,
-        action: 'sale.discount',
-        details: { number: sale.number, discount, authorizedBy: sale.discountAuthorizedBy?.name ?? null },
-      });
+      entries.push({ ...base, action: 'sale.discount', details: { number: sale.number, discount, authorizedBy: sale.discountAuthorizedBy?.name ?? null } });
     }
     if (dto.removedItems?.length) {
-      await this.audit.log({
-        ...base,
-        action: 'sale.items-removed',
-        details: toJson({ number: sale.number, items: dto.removedItems }),
-      });
+      entries.push({ ...base, action: 'sale.items-removed', details: toJson({ number: sale.number, items: dto.removedItems }) });
     }
     if (divergences.length) {
-      await this.audit.log({
-        ...base,
-        action: 'sale.price-divergence',
-        details: toJson({ number: sale.number, items: divergences }),
-      });
+      entries.push({ ...base, action: 'sale.price-divergence', details: toJson({ number: sale.number, items: divergences }) });
     }
+    return entries;
   }
 }

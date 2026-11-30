@@ -206,31 +206,50 @@ export class PayablesService {
   /** Baixa: registra o pagamento. */
   async pay(id: string, dto: PayPayableDto, user: AuthUser, ip: string) {
     if (dto.paidAt > addDays(todayIso(), 1)) throw badRequest('A data do pagamento não pode estar no futuro');
-    const { count } = await this.prisma.payable.updateMany({
-      where: { id, status: PayableStatus.OPEN },
-      data: { status: PayableStatus.PAID, paidAt: dateOnly(dto.paidAt), paidAmount: dto.paidAmount, paymentMethodName: dto.paymentMethodName, paidById: user.id },
-    });
-    if (!count) await this.failNotOpen(id);
-    await this.log(user, ip, 'payable.pay', id, toJson(dto));
+    await this.changeStatus(
+      id,
+      PayableStatus.OPEN,
+      { status: PayableStatus.PAID, paidAt: dateOnly(dto.paidAt), paidAmount: dto.paidAmount, paymentMethodName: dto.paymentMethodName, paidById: user.id },
+      () => this.failNotOpen(id),
+      { user, ip, action: 'payable.pay', details: toJson(dto) },
+    );
     return this.findOne(id);
   }
 
   /** Desfaz a baixa (pagamento lançado por engano). */
   async reopen(id: string, user: AuthUser, ip: string) {
-    const { count } = await this.prisma.payable.updateMany({
-      where: { id, status: PayableStatus.PAID },
-      data: { status: PayableStatus.OPEN, paidAt: null, paidAmount: null, paymentMethodName: null, paidById: null },
-    });
-    if (!count) throw badRequest('Só contas pagas podem ser reabertas');
-    await this.log(user, ip, 'payable.reopen', id);
+    await this.changeStatus(
+      id,
+      PayableStatus.PAID,
+      { status: PayableStatus.OPEN, paidAt: null, paidAmount: null, paymentMethodName: null, paidById: null },
+      () => Promise.reject(badRequest('Só contas pagas podem ser reabertas')),
+      { user, ip, action: 'payable.reopen' },
+    );
     return this.findOne(id);
   }
 
   async cancel(id: string, user: AuthUser, ip: string) {
-    const { count } = await this.prisma.payable.updateMany({ where: { id, status: PayableStatus.OPEN }, data: { status: PayableStatus.CANCELED } });
-    if (!count) await this.failNotOpen(id);
-    await this.log(user, ip, 'payable.cancel', id);
+    await this.changeStatus(id, PayableStatus.OPEN, { status: PayableStatus.CANCELED }, () => this.failNotOpen(id), { user, ip, action: 'payable.cancel' });
     return this.findOne(id);
+  }
+
+  /**
+   * Muda a situação da conta só se ela ainda está na situação esperada (trava otimista), e grava o
+   * registro na auditoria na mesma transação: pagamento, reabertura e cancelamento nunca ficam sem registro.
+   */
+  private async changeStatus(
+    id: string,
+    expected: PayableStatus,
+    data: Prisma.PayableUncheckedUpdateManyInput,
+    whenUnchanged: () => Promise<never>,
+    audit: { user: AuthUser; ip: string; action: string; details?: Prisma.InputJsonValue },
+  ) {
+    const link = await this.prisma.$transaction(async (tx) => {
+      const { count } = await tx.payable.updateMany({ where: { id, status: expected }, data });
+      if (!count) await whenUnchanged();
+      return this.audit.logInTransaction(tx, { userId: audit.user.id, action: audit.action, entity: 'payable', entityId: id, details: audit.details, ip: audit.ip });
+    });
+    this.audit.anchor(link);
   }
 
   async attach(id: string, dto: AttachmentDto, user: AuthUser, ip: string) {

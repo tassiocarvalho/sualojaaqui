@@ -10,7 +10,9 @@ type Tx = Prisma.TransactionClient;
  *   2. a venda;
  *   3. o cliente (fiado);
  *   4. o vale-troca e as parcelas;
- *   5. os produtos, em ordem crescente de id.
+ *   5. os produtos, em ordem crescente de id;
+ *   6. a cadeia da auditoria (AuditService.logInTransaction), sempre o último passo: quem a segura não
+ *      espera mais nenhuma trava de negócio, então ela não entra em ciclo com as outras.
  *
  * Exclusivas usam "FOR NO KEY UPDATE", nunca "FOR UPDATE": nenhuma dessas operações muda a chave
  * da linha, e "FOR UPDATE" conflitaria com a trava leve que o PostgreSQL põe na linha citada por

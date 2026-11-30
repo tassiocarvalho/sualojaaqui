@@ -130,11 +130,17 @@ export class StoreCreditsService {
     if (!credit) throw notFound('Vale');
     if (credit.canceledAt) throw badRequest('Este vale já foi cancelado');
     const balance = toNumber(credit.balance);
-    await this.prisma.$transaction([
-      this.prisma.storeCredit.update({ where: { id }, data: { canceledAt: new Date(), balance: 0 } }),
-      this.prisma.storeCreditEntry.create({ data: { creditId: id, type: 'CANCEL', amount: -balance, userId: user.id } }),
-    ]);
-    await this.audit.log({ userId: user.id, action: 'store-credit.cancel', entity: 'store-credit', entityId: id, details: { code: credit.code, balance }, ip });
+    const link = await this.prisma.$transaction(async (tx) => {
+      // Só cancela o saldo que foi lido: se o vale foi usado numa venda nesse meio-tempo, nada muda.
+      const { count } = await tx.storeCredit.updateMany({
+        where: { id, canceledAt: null, balance: credit.balance },
+        data: { canceledAt: new Date(), balance: 0 },
+      });
+      if (count === 0) throw badRequest('O saldo deste vale mudou agora há pouco (foi usado numa venda). Confira e tente de novo.');
+      await tx.storeCreditEntry.create({ data: { creditId: id, type: 'CANCEL', amount: -balance, userId: user.id } });
+      return this.audit.logInTransaction(tx, { userId: user.id, action: 'store-credit.cancel', entity: 'store-credit', entityId: id, details: { code: credit.code, balance }, ip });
+    });
+    this.audit.anchor(link);
     return this.findOne(id);
   }
 }
