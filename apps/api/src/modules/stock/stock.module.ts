@@ -1,4 +1,4 @@
-import { Body, Controller, ForbiddenException, Get, Module, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
+import { Body, Controller, ForbiddenException, Get, HttpCode, Module, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
 import { MovementType } from '@prisma/client';
 import { AuthUser } from '../../common/auth/auth-user';
 import { ClientIp, CurrentUser, RequirePermissions, RequirePin } from '../../common/auth/decorators';
@@ -43,15 +43,17 @@ class StockController {
   }
 
   /**
-   * A movimentação com este id já está gravada? O aparelho confere antes de descartar da fila offline
-   * um registro cujo envio ficou sem resposta. Para quem registra entradas ou saídas; só responde sim/não.
+   * Descarta da fila do aparelho uma movimentação cujo envio não chegou (ou ficou sem resposta). Se ela
+   * já foi gravada, nada é descartado; senão, o envio atrasado será recusado. Para quem registra entradas
+   * ou saídas.
    */
-  @Get('movements/:id/status')
-  async status(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser) {
+  @Post('movements/:id/discard')
+  @HttpCode(200)
+  discard(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser, @ClientIp() ip: string) {
     if (!hasPermission(user.role, Permission.STOCK_IN) && !hasPermission(user.role, Permission.STOCK_OUT)) {
       throw new ForbiddenException('Seu perfil não tem permissão para esta ação');
     }
-    return { recorded: await this.stock.exists(id) };
+    return this.stock.discard(id, user.id, ip);
   }
 }
 

@@ -6,6 +6,8 @@ type Tx = Prisma.TransactionClient;
  * Travas de linha das operações que mexem em dinheiro ou estoque.
  *
  * Ordem das travas (sempre a mesma, para duas transações nunca esperarem uma pela outra):
+ *   0. a operação enviada pelo aparelho, pelo id gerado nele (venda ou movimentação da fila) — o
+ *      descarte da fila segura só esta (e a auditoria, no fim);
  *   1. o caixa (turno) ou a nota de entrada;
  *   2. a venda;
  *   3. o cliente (fiado);
@@ -22,6 +24,18 @@ type Tx = Prisma.TransactionClient;
 
 /** Ordem crescente de id (a ordem em que os produtos são travados). */
 export const compareIds = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+/** Espaço das travas por operação (as travas de chave dupla não se misturam com as de chave única). */
+const OPERATION_LOCK_SPACE = 7301;
+
+/**
+ * Trava a venda ou movimentação pelo id gerado no aparelho, antes de existir a linha: gravar e descartar
+ * a mesma operação passam um de cada vez. Sem isso, o descarte podia conferir "não gravada" enquanto a
+ * gravação ainda estava em andamento, e ela entrava logo depois de sair da fila.
+ */
+export async function lockOperation(tx: Tx, id: string) {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(${OPERATION_LOCK_SPACE}::int, hashtext(${id}))`;
+}
 
 /** Trava o produto antes de ler algo que depende do saldo (ex.: custo médio na entrada de nota). */
 export async function lockProduct(tx: Tx, productId: string) {

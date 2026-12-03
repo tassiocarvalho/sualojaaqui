@@ -13,6 +13,8 @@ export enum ErrorCode {
   AUTHORIZATION_REQUIRED = 'AUTHORIZATION_REQUIRED',
   /** Não há caixa aberto (ou o turno informado já foi fechado). */
   CASH_CLOSED = 'CASH_CLOSED',
+  /** A venda ou movimentação foi descartada da fila do caixa antes de chegar: o envio atrasado é recusado. */
+  DISCARDED = 'DISCARDED',
 }
 
 export class AppException extends HttpException {

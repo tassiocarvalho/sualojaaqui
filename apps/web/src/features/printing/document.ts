@@ -177,13 +177,22 @@ export function cashReportDocument(session: CashSession, store: StoreBranding, l
   }
   if (closed && session.lateSales) {
     // Vendas feitas sem internet que chegaram depois da contagem: o fechamento não muda, mas a sobra tem explicação.
-    const { count, total, cash } = session.lateSales;
+    const { count, total, cash, outsideShift } = session.lateSales;
     blocks.push(
       { kind: 'separator' },
       { kind: 'text', text: 'Recebidas depois do fechamento', bold: true },
       { kind: 'pair', left: count === 1 ? '1 venda feita sem internet' : `${count} vendas feitas sem internet`, right: formatMoney(total) },
       { kind: 'pair', left: 'Delas, em dinheiro na gaveta', right: formatMoney(cash) },
     );
+    // As com horário fora do turno não são do turno que chegou atrasado: foram feitas depois do fechamento
+    // (o caixa sem internet não soube dele) ou o relógio do caixa está errado. Ficam à parte para a conferência.
+    if (outsideShift) {
+      blocks.push(
+        { kind: 'pair', left: `Do turno, chegaram atrasadas (${count - outsideShift.count})`, right: formatMoney(Math.round((total - outsideShift.total) * 100) / 100) },
+        { kind: 'pair', left: `Fora do horário do turno (${outsideShift.count})`, right: formatMoney(outsideShift.total), bold: true },
+        { kind: 'text', text: 'Feitas depois do fechamento ou com o relógio do caixa errado: confira com o operador.', small: true },
+      );
+    }
   }
   if (session.movements.length) {
     blocks.push({ kind: 'separator' }, { kind: 'text', text: 'Sangrias e suprimentos', bold: true });

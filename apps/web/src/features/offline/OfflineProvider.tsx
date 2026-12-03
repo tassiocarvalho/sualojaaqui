@@ -216,18 +216,19 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
   );
 
   /**
-   * Descarta um registro da fila. Durante o envio (nesta ou em outra aba), nada é descartado. Antes de
-   * apagar, pergunta ao servidor se o registro já foi gravado: um envio que ficou sem resposta pode ter
-   * chegado lá. Sem conexão não há como conferir, e o descarte espera a internet voltar.
+   * Descarta um registro da fila. Durante o envio (nesta ou em outra aba), nada é descartado. O descarte
+   * passa pelo servidor: se o registro já foi gravado (um envio que ficou sem resposta chegou lá), ele
+   * avisa e nada se perde; senão, o servidor passa a recusar esse envio se ele chegar depois. Sem
+   * conexão não há como fazer isso, e o descarte espera a internet voltar.
    */
   const discardFrom = useCallback(
-    async (store: typeof salesOutbox | typeof outbox, id: string, statusPath: string): Promise<DiscardResult> => {
+    async (store: typeof salesOutbox | typeof outbox, id: string, discardPath: string): Promise<DiscardResult> => {
       if (syncingRef.current) return { outcome: 'busy' };
       let result: DiscardResult = { outcome: 'busy' };
       const acquired = await withQueueLock(async () => {
         let status: { recorded: boolean; number?: number | null };
         try {
-          status = await http.get(statusPath);
+          status = await http.post(discardPath);
         } catch (error) {
           if (isNetworkError(error)) {
             result = { outcome: 'offline' };
@@ -245,8 +246,8 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
     [reload],
   );
 
-  const discardSale = useCallback((id: string) => discardFrom(salesOutbox, id, `/sales/${id}/status`), [discardFrom]);
-  const discard = useCallback((id: string) => discardFrom(outbox, id, `/stock/movements/${id}/status`), [discardFrom]);
+  const discardSale = useCallback((id: string) => discardFrom(salesOutbox, id, `/sales/${id}/discard`), [discardFrom]);
+  const discard = useCallback((id: string) => discardFrom(outbox, id, `/stock/movements/${id}/discard`), [discardFrom]);
 
   const refreshCatalog = useCallback(() => refreshCatalogFromApi(), []);
 

@@ -1,8 +1,8 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
-import { CashSessionStatus, MovementSource, MovementType, PaymentKind, Prisma, SaleStatus } from '@prisma/client';
+import { CashSessionStatus, DiscardedOperationKind, MovementSource, MovementType, PaymentKind, Prisma, SaleStatus } from '@prisma/client';
 import { AuthUser } from '../../common/auth/auth-user';
-import { OFFLINE_OPERATOR_AUDIENCE, type OfflineOperatorPayload } from '../../common/auth/offline-operator';
+import { OFFLINE_OPERATOR_AUDIENCE, OFFLINE_OPERATOR_TTL_SECONDS, type OfflineOperatorPayload } from '../../common/auth/offline-operator';
 import { hasPermission, Permission } from '../../common/auth/permissions';
 import { toNumber } from '../../common/decimal';
 import { AppException, badRequest, ErrorCode, notFound } from '../../common/errors';
@@ -10,9 +10,11 @@ import { isValidDocument } from '../../common/document';
 import { deterministicUuid } from '../../common/ids';
 import { toJson } from '../../common/json';
 import { Paginated, toSkipTake } from '../../common/pagination';
-import { compareIds, lockCashSession, lockCustomer, lockSale, transactionWithRetry } from '../../common/prisma/locks';
+import { assertNotDiscarded, markDiscarded } from '../../common/prisma/discarded';
+import { compareIds, lockCashSession, lockCustomer, lockOperation, lockSale, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { type AuditEntry, AuditService } from '../audit/audit.service';
+import { type KitPartRef, sameParts } from '../products/domain/kit-composition';
 import { SettingsService } from '../settings/settings.service';
 import { StockService } from '../stock/stock.service';
 import { calculateSale, fromCents, SaleRuleError, settlePayments } from './domain/sale-calculator';
@@ -30,7 +32,6 @@ type OperatorProof = 'sender' | 'token';
  * a folga só impede usar um comprovante obtido muito depois para assinar uma venda antiga.
  */
 const OPERATOR_CLOCK_SKEW_SECONDS = 12 * 60 * 60;
-type KitPartRef = { productId: string; quantity: number };
 type SaleProduct = Prisma.ProductGetPayload<{ include: { kitComponents: { include: { component: { select: { costPrice: true } } } } } }>;
 const cashClosed = (message = 'Este caixa já foi fechado') => new AppException(HttpStatus.CONFLICT, message, ErrorCode.CASH_CLOSED);
 
@@ -113,8 +114,11 @@ export class SalesService {
 
     let result;
     try {
-      // Ordem das travas: caixa → cliente → vale → produtos (ver common/prisma/locks.ts).
+      // Ordem das travas: a venda (pelo id) → caixa → cliente → vale → produtos (ver common/prisma/locks.ts).
       result = await transactionWithRetry(this.prisma, async (tx) => {
+        // Descartada da fila do caixa antes de chegar (envio que tinha ficado sem resposta): não entra.
+        await lockOperation(tx, dto.id);
+        await assertNotDiscarded(tx, dto.id, DiscardedOperationKind.SALE);
         // O fechamento do caixa espera esta venda terminar (ou ela encontra o caixa já fechado).
         const status = await lockCashSession(tx, session.id, 'share');
         const afterClose = offline && status === CashSessionStatus.CLOSED;
@@ -287,8 +291,10 @@ export class SalesService {
   /**
    * Composição de cada item: null para produto simples; para kit, os itens que saíram e o custo deles.
    * O caixa manda a composição que viu na hora da venda. Se o kit mudou depois:
-   *  - venda offline: vale a composição vendida (é a mercadoria que saiu do balcão), e a diferença
-   *    vai para a auditoria — a venda não fica presa na fila;
+   *  - venda offline: vale a composição vendida (é a mercadoria que saiu do balcão), desde que o kit
+   *    tenha tido essa composição (histórico em kit_composition_versions); a diferença vai para a
+   *    auditoria e a venda não fica presa na fila. Composição que o kit nunca teve é recusada: não é o
+   *    aparelho que escolhe o que sai do estoque;
    *  - venda online: é recusada (o kit mudou no meio do atendimento; o operador refaz o item).
    */
   private async soldCompositions(dto: CreateSaleDto, byId: Map<string, SaleProduct>, offline: boolean) {
@@ -300,24 +306,40 @@ export class SalesService {
       const current = product.isKit
         ? product.kitComponents.map((c) => ({ componentId: c.componentId, quantity: toNumber(c.quantity), costPrice: c.component.costPrice }))
         : null;
-      const sold = item.kitComponents;
-      const same =
-        !sold ||
-        (sold.length === (current?.length ?? 0) &&
-          new Set(sold.map((c) => c.productId)).size === sold.length &&
-          sold.every((c) => current?.some((part) => part.componentId === c.productId && part.quantity === c.quantity)));
-      if (same) return { current, sold: null };
+      const currentRefs = (current ?? []).map((c) => ({ productId: c.componentId, quantity: c.quantity }));
+      const sold = item.kitComponents?.map((c) => ({ productId: c.productId, quantity: c.quantity }));
+      if (!sold || sameParts(sold, currentRefs)) return { current, sold: null };
       if (!offline) throw conflict(product.name, ' durante a venda');
       // Era produto simples na venda e virou kit: não há como baixar o "kit" (ele não tem estoque próprio).
       if (!sold.length) throw conflict(product.name, ' depois da venda (era um produto simples)');
-      kitChanges.push({
-        productId: product.id,
-        name: product.name,
-        sold: sold.map((c) => ({ productId: c.productId, quantity: c.quantity })),
-        current: (current ?? []).map((c) => ({ productId: c.componentId, quantity: c.quantity })),
-      });
+      kitChanges.push({ productId: product.id, name: product.name, sold, current: currentRefs });
       return { current, sold };
     });
+
+    // A composição vendida precisa ser uma que o kit teve numa época em que o caixa podia conhecê-la:
+    // o catálogo do aparelho não é mais velho que o comprovante do operador (OFFLINE_OPERATOR_TTL_SECONDS),
+    // e o relógio dele pode estar adiantado ou atrasado (OPERATOR_CLOCK_SKEW_SECONDS).
+    if (kitChanges.length) {
+      const at = dto.occurredAt.getTime();
+      const versions = await this.prisma.kitCompositionVersion.findMany({
+        where: {
+          kitId: { in: kitChanges.map((c) => c.productId) },
+          validFrom: { lte: new Date(at + OPERATOR_CLOCK_SKEW_SECONDS * 1000) },
+          OR: [{ validTo: null }, { validTo: { gte: new Date(at - OFFLINE_OPERATOR_TTL_SECONDS * 1000) } }],
+        },
+        select: { kitId: true, components: true },
+      });
+      for (const change of kitChanges) {
+        const known = versions.some((v) => v.kitId === change.productId && sameParts(change.sold, v.components as unknown as KitPartRef[]));
+        if (!known) {
+          throw new AppException(
+            HttpStatus.CONFLICT,
+            `A composição de "${change.name}" enviada pelo caixa não é nenhuma que o kit teve: a venda não pode dar baixa nesses itens.`,
+            ErrorCode.CONFLICT,
+          );
+        }
+      }
+    }
 
     const soldIds = [...new Set(plan.flatMap(({ sold }) => (sold ?? []).map((c) => c.productId)))];
     const soldProducts = soldIds.length
@@ -334,10 +356,25 @@ export class SalesService {
     return { parts, kitChanges };
   }
 
-  /** Se a venda já foi gravada (para a fila offline conferir antes de descartar). */
-  async status(id: string) {
-    const sale = await this.prisma.sale.findUnique({ where: { id }, select: { number: true } });
-    return sale ? { recorded: true, number: sale.number } : { recorded: false, number: null };
+  /**
+   * Descarta da fila do caixa uma venda que ainda não chegou. Se ela já foi gravada (o envio que ficou
+   * sem resposta chegou), não descarta nada e devolve o número dela. Senão, marca o id como descartado:
+   * se esse envio chegar depois, é recusado. Com a venda travada pelo id, uma gravação em andamento
+   * termina antes desta conferência.
+   */
+  async discard(id: string, user: AuthUser, ip: string) {
+    const { result, link } = await transactionWithRetry(this.prisma, async (tx) => {
+      await lockOperation(tx, id);
+      const sale = await tx.sale.findUnique({ where: { id }, select: { number: true } });
+      if (sale) return { result: { recorded: true, number: sale.number }, link: null };
+      const fresh = await markDiscarded(tx, id, DiscardedOperationKind.SALE);
+      const link = fresh
+        ? await this.audit.logInTransaction(tx, { userId: user.id, action: 'sale.discard', entity: 'sale', entityId: id, ip })
+        : null;
+      return { result: { recorded: false, number: null }, link };
+    });
+    this.audit.anchor(link);
+    return result;
   }
 
   /** Cancela uma venda do turno aberto e devolve os itens ao estoque. */

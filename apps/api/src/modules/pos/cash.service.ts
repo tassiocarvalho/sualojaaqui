@@ -184,15 +184,32 @@ export class CashService {
     };
   }
 
-  /** Vendas que chegaram depois do fechamento, por caixa, numa consulta só (para a lista de caixas). */
+  /**
+   * Vendas que chegaram depois do fechamento, por caixa, numa consulta só (para a lista de caixas),
+   * com à parte as feitas fora do horário do turno (ver `lateSales`).
+   */
   private async lateSalesBySession(sessionIds: string[]) {
-    if (!sessionIds.length) return new Map<string, { count: number; total: number }>();
-    const rows = await this.prisma.$queryRaw<{ sessionId: string; count: bigint; total: Prisma.Decimal }[]>`
-      SELECT s."sessionId", count(*) AS count, sum(s.total) AS total
+    type Late = { count: number; total: number; outsideShift: { count: number; total: number } | null };
+    if (!sessionIds.length) return new Map<string, Late>();
+    const rows = await this.prisma.$queryRaw<
+      { sessionId: string; count: bigint; total: Prisma.Decimal; outsideCount: bigint; outsideTotal: Prisma.Decimal | null }[]
+    >`
+      SELECT s."sessionId", count(*) AS count, sum(s.total) AS total,
+             count(*) FILTER (WHERE s."occurredAt" < c."openedAt" OR s."occurredAt" > c."closedAt") AS "outsideCount",
+             sum(s.total) FILTER (WHERE s."occurredAt" < c."openedAt" OR s."occurredAt" > c."closedAt") AS "outsideTotal"
       FROM sales s JOIN cash_sessions c ON c.id = s."sessionId"
       WHERE s."sessionId" = ANY(${sessionIds}::uuid[]) AND s.status = 'COMPLETED' AND s."createdAt" > c."closedAt"
       GROUP BY s."sessionId"`;
-    return new Map(rows.map((r) => [r.sessionId, { count: Number(r.count), total: toNumber(r.total) }]));
+    return new Map<string, Late>(
+      rows.map((r) => [
+        r.sessionId,
+        {
+          count: Number(r.count),
+          total: toNumber(r.total),
+          outsideShift: Number(r.outsideCount) ? { count: Number(r.outsideCount), total: toNumber(r.outsideTotal ?? 0) } : null,
+        },
+      ]),
+    );
   }
 
   /** Relatório do turno (abertura, vendas por forma de pagamento, sangrias e fechamento) — usado na reimpressão. */
@@ -207,27 +224,36 @@ export class CashService {
       session.status === CashSessionStatus.CLOSED && session.closingSummary
         ? normalizeCashSummary(session.closingSummary)
         : await this.summarize(session);
-    const lateSales = session.status === CashSessionStatus.CLOSED && session.closedAt ? await this.lateSales(session.id, session.closedAt) : null;
+    const lateSales =
+      session.status === CashSessionStatus.CLOSED && session.closedAt
+        ? await this.lateSales({ id: session.id, openedAt: session.openedAt, closedAt: session.closedAt })
+        : null;
     return { ...this.toView(session, summary), lateSales };
   }
 
   /**
    * Vendas feitas sem internet neste caixa que só chegaram depois do fechamento (o caixa foi fechado em
    * outro aparelho). O fechamento conferido não muda; elas aparecem à parte e explicam a sobra na gaveta.
+   * `outsideShift` separa as que têm horário fora do turno — feitas depois do fechamento por um caixa
+   * que não sabia dele, ou com o relógio errado — das que eram do turno e só chegaram atrasadas.
    */
-  private async lateSales(sessionId: string, closedAt: Date) {
+  private async lateSales(session: { id: string; openedAt: Date; closedAt: Date }) {
     const sales = await this.prisma.sale.findMany({
-      where: { sessionId, status: SaleStatus.COMPLETED, createdAt: { gt: closedAt } },
-      select: { total: true, change: true, payments: { select: { methodKind: true, amount: true } } },
+      where: { sessionId: session.id, status: SaleStatus.COMPLETED, createdAt: { gt: session.closedAt } },
+      select: { total: true, change: true, occurredAt: true, payments: { select: { methodKind: true, amount: true } } },
     });
     if (!sales.length) return null;
     const cents = (value: Prisma.Decimal) => Math.round(toNumber(value) * 100);
-    const totalCents = sales.reduce((sum, s) => sum + cents(s.total), 0);
-    const cashCents = sales.reduce(
-      (sum, s) => sum + s.payments.filter((p) => p.methodKind === PaymentKind.CASH).reduce((paid, p) => paid + cents(p.amount), 0) - cents(s.change),
-      0,
-    );
-    return { count: sales.length, total: totalCents / 100, cash: cashCents / 100 };
+    const sum = (list: typeof sales) => {
+      const totalCents = list.reduce((acc, s) => acc + cents(s.total), 0);
+      const cashCents = list.reduce(
+        (acc, s) => acc + s.payments.filter((p) => p.methodKind === PaymentKind.CASH).reduce((paid, p) => paid + cents(p.amount), 0) - cents(s.change),
+        0,
+      );
+      return { count: list.length, total: totalCents / 100, cash: cashCents / 100 };
+    };
+    const outside = sales.filter((s) => s.occurredAt < session.openedAt || s.occurredAt > session.closedAt);
+    return { ...sum(sales), outsideShift: outside.length ? sum(outside) : null };
   }
 
   async findOpen(sessionId: string, db: Db = this.prisma) {

@@ -15,6 +15,7 @@ let pixId: string;
 let product: { id: string };
 let terminalSeq = 0;
 const MANAGER_PIN = '246810';
+const pin = { headers: { 'x-operation-pin': ADMIN_PIN } };
 
 const salePayload = (sessionId: string, amount: number, extra: Record<string, unknown> = {}) => ({
   id: newId(),
@@ -67,7 +68,8 @@ describe('venda offline enviada depois', () => {
     // O fechamento continua o que foi conferido; a sobra de R$ 30 agora tem explicação.
     const report = await manager.get(`/cash/sessions/${sessionId}`);
     expect(report.body).toMatchObject({ status: 'CLOSED', expectedCash: 50, countedCash: 80, difference: 30 });
-    expect(report.body.lateSales).toEqual({ count: 1, total: 30, cash: 30 });
+    // Feita dentro do turno, só chegou depois: não é venda fora do turno.
+    expect(report.body.lateSales).toEqual({ count: 1, total: 30, cash: 30, outsideShift: null });
     const audit = await ctx.prisma.auditLog.findFirst({ where: { action: 'sale.after-close', entityId: pending.id } });
     expect(audit).not.toBeNull();
 
@@ -91,7 +93,15 @@ describe('venda offline enviada depois', () => {
     expect(afterClosing.status, JSON.stringify(afterClosing.body)).toBe(201);
     expect(await ctx.prisma.sale.count({ where: { sessionId } })).toBe(2);
     expect(await ctx.prisma.auditLog.count({ where: { action: 'sale.outside-shift', entityId: late.id } })).toBe(1);
-    expect((await manager.get(`/cash/sessions/${sessionId}`)).body.lateSales).toEqual({ count: 2, total: 40, cash: 40 });
+    // O fechamento separa a venda feita depois dele das que eram do turno e só chegaram atrasadas.
+    expect((await manager.get(`/cash/sessions/${sessionId}`)).body.lateSales).toEqual({
+      count: 2,
+      total: 40,
+      cash: 40,
+      outsideShift: { count: 1, total: 10, cash: 10 },
+    });
+    const listed = (await manager.get('/cash/sessions')).body.items.find((s: { id: string }) => s.id === sessionId);
+    expect(listed.lateSales).toEqual({ count: 2, total: 40, outsideShift: { count: 1, total: 10 } });
   });
 
   it('outra pessoa envia a fila: a venda fica no nome de quem vendeu, com a autorização de desconto dela', async () => {
@@ -147,48 +157,147 @@ describe('venda offline enviada depois', () => {
     expect(asSession.hasSession()).toBe(false);
   });
 
-  it('kit alterado depois da venda offline: baixa pela composição vendida e a diferença vai para a auditoria', async () => {
-    const sessionId = await openSession(ana.client);
-    const component = await seedProduct(ctx.prisma, { name: 'Componente', sku: 'OFFKIT1', salePrice: 4, stock: 20 });
-    const kit = await ctx.prisma.product.create({
-      data: {
-        name: 'Kit offline', sku: 'OFFKIT', categoryId: component.categoryId, unit: 'UN', salePrice: 10, isKit: true,
-        replenishmentEnabled: false, avgDailyConsumption: 0, maxDailyConsumption: 0, leadTimeDays: 0,
-        minimumStock: 0, safetyStock: 0, reorderPoint: 0,
-        kitComponents: { create: { componentId: component.id, quantity: 2 } },
-      },
+  describe('kit alterado depois da venda offline', () => {
+    let sessionId: string;
+    let component: { id: string; categoryId: string };
+    let kitId: string;
+    const stockOf = async (id: string) => Number((await ctx.prisma.product.findUniqueOrThrow({ where: { id } })).currentStock);
+    const sold = (quantity: number) => ({ productId: kitId, quantity: 1, unitPrice: 10, kitComponents: [{ productId: component.id, quantity }] });
+
+    beforeAll(async () => {
+      sessionId = await openSession(ana.client);
+      component = await seedProduct(ctx.prisma, { name: 'Componente', sku: 'OFFKIT1', salePrice: 4, stock: 20 });
+      // Cadastro pela tela: o kit levava 1 unidade do componente; depois passou para 2.
+      const created = await admin.request(
+        'POST',
+        '/products',
+        { name: 'Kit offline', sku: 'OFFKIT', categoryId: component.categoryId, unit: 'UN', salePrice: 10, isKit: true, components: [{ productId: component.id, quantity: 1 }] },
+        pin,
+      );
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      kitId = created.body.id;
+      const changed = await admin.request('PATCH', `/products/${kitId}`, { components: [{ productId: component.id, quantity: 2 }] }, pin);
+      expect(changed.status, JSON.stringify(changed.body)).toBe(200);
     });
-    // No balcão o kit levava 1 unidade do componente; depois o cadastro passou para 2.
-    const sold = { productId: kit.id, quantity: 1, unitPrice: 10, kitComponents: [{ productId: component.id, quantity: 1 }] };
 
-    // Online (operador no balcão), a mudança no meio do atendimento é recusada: ele passa o item de novo.
-    const online = await ana.client.post('/sales', salePayload(sessionId, 10, { items: [sold], payments: [{ methodId: pixId, amount: 10 }] }));
-    expect(online.status).toBe(409);
+    it('a composição que o kit teve: baixa por ela e a diferença vai para a auditoria', async () => {
+      // Online (operador no balcão), a mudança no meio do atendimento é recusada: ele passa o item de novo.
+      const online = await ana.client.post('/sales', salePayload(sessionId, 10, { items: [sold(1)], payments: [{ methodId: pixId, amount: 10 }] }));
+      expect(online.status).toBe(409);
 
-    // Offline, a venda já aconteceu: não fica presa na fila.
-    const payload = salePayload(sessionId, 10, { offline: true, operatorToken: await operatorToken(ana.client), items: [sold] });
-    const sent = await ana.client.post('/sales', payload);
-    expect(sent.status, JSON.stringify(sent.body)).toBe(201);
-    expect(Number((await ctx.prisma.product.findUniqueOrThrow({ where: { id: component.id } })).currentStock)).toBe(19);
-    const item = await ctx.prisma.saleItem.findFirstOrThrow({ where: { saleId: payload.id } });
-    expect(item.kitComponents).toEqual([{ productId: component.id, quantity: 1 }]); // cancelamento e devolução devolvem isto
-    const changed = await ctx.prisma.auditLog.findFirstOrThrow({ where: { action: 'sale.kit-changed', entityId: payload.id } });
-    expect(changed.details).toMatchObject({ items: [{ sold: [{ quantity: 1 }], current: [{ quantity: 2 }] }] });
+      // Offline, a venda já aconteceu: não fica presa na fila.
+      const before = await stockOf(component.id);
+      const payload = salePayload(sessionId, 10, { offline: true, operatorToken: await operatorToken(ana.client), items: [sold(1)] });
+      const sent = await ana.client.post('/sales', payload);
+      expect(sent.status, JSON.stringify(sent.body)).toBe(201);
+      expect(await stockOf(component.id)).toBe(before - 1);
+      const item = await ctx.prisma.saleItem.findFirstOrThrow({ where: { saleId: payload.id } });
+      expect(item.kitComponents).toEqual([{ productId: component.id, quantity: 1 }]); // cancelamento e devolução devolvem isto
+      const changed = await ctx.prisma.auditLog.findFirstOrThrow({ where: { action: 'sale.kit-changed', entityId: payload.id } });
+      expect(changed.details).toMatchObject({ items: [{ sold: [{ quantity: 1 }], current: [{ quantity: 2 }] }] });
+    });
+
+    it('composição que o kit nunca teve é recusada, sem baixar nada', async () => {
+      const before = await stockOf(component.id);
+      const forged = salePayload(sessionId, 10, { offline: true, operatorToken: await operatorToken(ana.client), items: [sold(0.5)] });
+      const sent = await ana.client.post('/sales', forged);
+      expect(sent.status).toBe(409);
+      expect(await ctx.prisma.sale.count({ where: { id: forged.id } })).toBe(0);
+      expect(await stockOf(component.id)).toBe(before);
+    });
+
+    it('composição substituída muito antes da venda (mais que o prazo do comprovante do operador) é recusada', async () => {
+      // A composição de 1 unidade deixou de valer há 40 dias: nenhum caixa offline ainda a teria.
+      await ctx.prisma.kitCompositionVersion.updateMany({
+        where: { kitId, validTo: { not: null } },
+        data: { validFrom: new Date(Date.now() - 60 * 86_400_000), validTo: new Date(Date.now() - 40 * 86_400_000) },
+      });
+      const stale = salePayload(sessionId, 10, { offline: true, operatorToken: await operatorToken(ana.client), items: [sold(1)] });
+      expect((await ana.client.post('/sales', stale)).status).toBe(409);
+    });
   });
 
-  it('o caixa confere no servidor se uma venda ou movimentação da fila já foi gravada', async () => {
-    const sessionId = await openSession(ana.client);
-    const sale = salePayload(sessionId, 10, { offline: true, operatorToken: await operatorToken(ana.client) });
-    expect((await ana.client.get(`/sales/${sale.id}/status`)).body).toEqual({ recorded: false, number: null });
-    const created = await ana.client.post('/sales', sale);
-    // Outro operador também consegue conferir (ele pode estar logado no caixa quando a fila é revista).
-    expect((await bruno.client.get(`/sales/${sale.id}/status`)).body).toEqual({ recorded: true, number: created.body.sale.number });
+  describe('descartar da fila', () => {
+    /** Espera até haver `count` transações aguardando trava no banco (a requisição chegou lá e está parada). */
+    async function waitForLockWaiters(count: number) {
+      for (let attempt = 0; attempt < 400; attempt++) {
+        const [{ waiting }] = await ctx.prisma.$queryRaw<{ waiting: bigint }[]>`SELECT count(*) AS waiting FROM pg_locks WHERE NOT granted`;
+        if (Number(waiting) >= count) return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error(`esperava ${count} transação(ões) aguardando trava`);
+    }
 
-    const movementId = newId();
-    expect((await admin.get(`/stock/movements/${movementId}/status`)).body).toEqual({ recorded: false });
-    const pin = { headers: { 'x-operation-pin': ADMIN_PIN } };
-    expect((await admin.request('POST', '/stock/entries', { id: movementId, productId: product.id, type: 'IN_PURCHASE', quantity: 1 }, pin)).status).toBe(201);
-    expect((await admin.get(`/stock/movements/${movementId}/status`)).body).toEqual({ recorded: true });
+    it('venda já gravada não é descartada: outro operador recebe o número dela', async () => {
+      const sessionId = await openSession(ana.client);
+      const sale = salePayload(sessionId, 10, { offline: true, operatorToken: await operatorToken(ana.client) });
+      const created = await ana.client.post('/sales', sale);
+      expect(created.status).toBe(201);
+      expect((await bruno.client.post(`/sales/${sale.id}/discard`)).body).toEqual({ recorded: true, number: created.body.sale.number });
+      expect(await ctx.prisma.discardedOperation.count({ where: { id: sale.id } })).toBe(0);
+    });
+
+    it('venda descartada antes de chegar: o envio atrasado é recusado e nada é gravado', async () => {
+      const sessionId = await openSession(ana.client);
+      const sale = salePayload(sessionId, 10, { offline: true, operatorToken: await operatorToken(ana.client) });
+      const before = Number((await ctx.prisma.product.findUniqueOrThrow({ where: { id: product.id } })).currentStock);
+
+      expect((await ana.client.post(`/sales/${sale.id}/discard`)).body).toEqual({ recorded: false, number: null });
+      expect((await ana.client.post(`/sales/${sale.id}/discard`)).body).toEqual({ recorded: false, number: null }); // repetir não muda nada
+      expect(await ctx.prisma.auditLog.count({ where: { action: 'sale.discard', entityId: sale.id } })).toBe(1);
+
+      // O envio que tinha ficado sem resposta chega agora.
+      const late = await ana.client.post('/sales', sale);
+      expect(late.status).toBe(409);
+      expect(late.body.code).toBe('DISCARDED');
+      expect(await ctx.prisma.sale.count({ where: { id: sale.id } })).toBe(0);
+      expect(Number((await ctx.prisma.product.findUniqueOrThrow({ where: { id: product.id } })).currentStock)).toBe(before);
+    });
+
+    it('venda ainda sendo gravada: o descarte espera a gravação terminar e avisa que ela entrou', async () => {
+      const sessionId = await openSession(ana.client);
+      const sale = salePayload(sessionId, 10, { offline: true, operatorToken: await operatorToken(ana.client) });
+
+      // Segura o caixa (como um fechamento demorado): a venda entra na transação e fica parada nele.
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => (release = resolve));
+      let holding!: () => void;
+      const held = new Promise<void>((resolve) => (holding = resolve));
+      const holder = ctx.prisma.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT id FROM cash_sessions WHERE id = ${sessionId}::uuid FOR NO KEY UPDATE`;
+          holding();
+          await released;
+        },
+        { timeout: 30_000 },
+      );
+      await held;
+
+      const sending = ana.client.post('/sales', sale);
+      await waitForLockWaiters(1);
+      const discarding = ana.client.post(`/sales/${sale.id}/discard`);
+      await waitForLockWaiters(2);
+      release();
+      await holder;
+
+      const [sent, discarded] = await Promise.all([sending, discarding]);
+      expect(sent.status, JSON.stringify(sent.body)).toBe(201);
+      expect(discarded.body).toEqual({ recorded: true, number: sent.body.sale.number });
+    });
+
+    it('movimentação: a descartada não é gravada se o envio chegar depois; a já gravada não é descartada', async () => {
+      const movementId = newId();
+      expect((await admin.post(`/stock/movements/${movementId}/discard`)).body).toEqual({ recorded: false });
+      const late = await admin.request('POST', '/stock/entries', { id: movementId, productId: product.id, type: 'IN_PURCHASE', quantity: 1 }, pin);
+      expect(late.status).toBe(409);
+      expect(late.body.code).toBe('DISCARDED');
+      expect(await ctx.prisma.stockMovement.count({ where: { id: movementId } })).toBe(0);
+
+      const recordedId = newId();
+      expect((await admin.request('POST', '/stock/entries', { id: recordedId, productId: product.id, type: 'IN_PURCHASE', quantity: 1 }, pin)).status).toBe(201);
+      expect((await admin.post(`/stock/movements/${recordedId}/discard`)).body).toEqual({ recorded: true });
+      expect(await ctx.prisma.discardedOperation.count({ where: { id: recordedId } })).toBe(0);
+    });
   });
 
   it('relógio do caixa atrasado: a venda entra; comprovante usado dias antes de ser emitido é recusado', async () => {

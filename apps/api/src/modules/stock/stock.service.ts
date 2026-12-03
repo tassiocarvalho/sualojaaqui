@@ -1,9 +1,10 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { MovementSource, MovementType, Prisma, PurchaseRequestStatus } from '@prisma/client';
+import { DiscardedOperationKind, MovementSource, MovementType, Prisma, PurchaseRequestStatus } from '@prisma/client';
 import { toNumber } from '../../common/decimal';
 import { AppException, badRequest, ErrorCode, notFound } from '../../common/errors';
 import { Paginated, toSkipTake } from '../../common/pagination';
-import { compareIds, lockProduct, transactionWithRetry } from '../../common/prisma/locks';
+import { assertNotDiscarded, markDiscarded } from '../../common/prisma/discarded';
+import { compareIds, lockOperation, lockProduct, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { needsReorder, suggestOrderQuantity } from '../products/domain/replenishment';
@@ -75,6 +76,11 @@ export class StockService {
   async register(command: RegisterMovementCommand, ip: string) {
     const settings = await this.settings.get();
     const { result, link } = await transactionWithRetry(this.prisma, async (tx) => {
+      // Movimentação da fila do aparelho: descartada lá antes de chegar, não entra.
+      if (command.id) {
+        await lockOperation(tx, command.id);
+        await assertNotDiscarded(tx, command.id, DiscardedOperationKind.STOCK_MOVEMENT);
+      }
       await lockProduct(tx, command.productId);
       const result = await this.registerInTransaction(tx, command, {
         allowNegative: settings.allowNegativeStock,
@@ -205,9 +211,22 @@ export class StockService {
     return { registered: movements.length, results };
   }
 
-  /** Se a movimentação já foi gravada (para a fila offline conferir antes de descartar). */
-  async exists(id: string) {
-    return (await this.prisma.stockMovement.count({ where: { id } })) > 0;
+  /**
+   * Descarta da fila do aparelho uma movimentação que ainda não chegou. Já gravada: não descarta nada.
+   * Senão, marca o id como descartado e o envio atrasado é recusado (ver `register`).
+   */
+  async discard(id: string, userId: string, ip: string) {
+    const { recorded, link } = await transactionWithRetry(this.prisma, async (tx) => {
+      await lockOperation(tx, id);
+      if (await tx.stockMovement.findUnique({ where: { id }, select: { id: true } })) return { recorded: true, link: null };
+      const fresh = await markDiscarded(tx, id, DiscardedOperationKind.STOCK_MOVEMENT);
+      const link = fresh
+        ? await this.audit.logInTransaction(tx, { userId, action: 'stock.discard', entity: 'stock-movement', entityId: id, ip })
+        : null;
+      return { recorded: false, link };
+    });
+    this.audit.anchor(link);
+    return { recorded };
   }
 
   async list(query: ListMovementsQueryDto): Promise<Paginated<ReturnType<typeof toMovementView>>> {

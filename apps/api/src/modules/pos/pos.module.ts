@@ -136,13 +136,14 @@ class SalesController {
   }
 
   /**
-   * A venda com este id já está gravada? O caixa confere antes de descartar da fila offline uma venda
-   * cujo envio ficou sem resposta (o servidor pode ter gravado). Só responde sim/não e o número.
+   * Descarta da fila do caixa uma venda cujo envio não chegou (ou ficou sem resposta). Se ela já foi
+   * gravada, nada é descartado e a resposta traz o número dela; senão, o envio atrasado será recusado.
    */
-  @Get(':id/status')
+  @Post(':id/discard')
+  @HttpCode(200)
   @RequirePermissions(Permission.POS_SELL)
-  status(@Param('id', ParseUUIDPipe) id: string) {
-    return this.sales.status(id);
+  discard(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser, @ClientIp() ip: string) {
+    return this.sales.discard(id, user, ip);
   }
 
   @Get(':id')

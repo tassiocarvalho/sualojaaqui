@@ -103,6 +103,14 @@ describe('backup e restauração', () => {
     const draft = await admin.post('/purchase-invoices', { items: [{ productId: product.id, quantity: 10, unitCost: 4, description: 'Café' }] });
     expect((await admin.post(`/purchase-invoices/${draft.body.id}/finalize`)).status).toBe(200);
     expect((await admin.patch('/settings', { orderCoverageDays: 12 })).status).toBe(200);
+    // Kit (com o histórico de composições que a venda offline confere).
+    const kit = await admin.request(
+      'POST',
+      '/products',
+      { name: 'Kit café', sku: 'KITCAF', categoryId: product.categoryId, unit: 'UN', salePrice: 25, isKit: true, components: [{ productId: product.id, quantity: 2 }] },
+      { headers: { 'x-operation-pin': ADMIN_PIN } },
+    );
+    expect(kit.status, JSON.stringify(kit.body)).toBe(201);
     // Volume que obriga a restauração a dividir a carga em vários lotes de INSERT.
     await ctx.prisma.product.createMany({
       data: Array.from({ length: 2500 }, (_, i) => ({
@@ -178,10 +186,10 @@ describe('backup e restauração', () => {
     expect(integrity.body, JSON.stringify(integrity.body)).toMatchObject({ ok: true, problemCount: 0 });
   });
 
-  it('backup de uma versão anterior (sem as colunas novas) volta com o histórico reconstruído', async () => {
+  it('backup de uma versão anterior (sem as colunas e tabelas novas) volta com o histórico reconstruído', async () => {
     expect(saved, 'depende do backup do teste anterior').toBeDefined();
     const { file, key, before } = saved!;
-    // O mesmo backup, como uma versão anterior o gravaria: sem as colunas criadas depois.
+    // O mesmo backup, como uma versão anterior o gravaria: sem as colunas e tabelas criadas depois.
     const payload = backupModule.readBackup(file, key) as { tables: Record<string, Record<string, unknown>[]> };
     const dropped: Record<string, string[]> = {
       purchase_requests: ['receivedQuantity'],
@@ -192,6 +200,9 @@ describe('backup e restauração', () => {
     for (const [table, columns] of Object.entries(dropped)) {
       for (const row of payload.tables[table] ?? []) for (const column of columns) delete row[column];
     }
+    expect(payload.tables.kit_composition_versions).toHaveLength(1);
+    delete payload.tables.kit_composition_versions;
+    delete payload.tables.discarded_operations;
     const oldFile = join(dir, 'versao-anterior.vlbak');
     writeFileSync(oldFile, cryptoModule.encryptBackup(gzipSync(JSON.stringify(payload)), key));
 
@@ -207,10 +218,17 @@ describe('backup e restauração', () => {
     const product = await ctx.prisma.product.findUniqueOrThrow({ where: { sku: 'CAF500' } });
     const lossCosts = await ctx.prisma.stockMovement.findMany({ where: { type: 'OUT_LOSS' }, select: { unitCost: true } });
     expect(lossCosts.map((m) => Number(m.unitCost))).toEqual([Number(product.costPrice)]);
+    // Composição do kit: a atual, valendo desde o cadastro dele (como na migration que criou o histórico).
+    const kit = await ctx.prisma.product.findUniqueOrThrow({ where: { sku: 'KITCAF' } });
+    const versions = await ctx.prisma.kitCompositionVersion.findMany({ select: { kitId: true, components: true, validFrom: true, validTo: true } });
+    expect(versions).toEqual([{ kitId: kit.id, components: [{ productId: product.id, quantity: 2 }], validFrom: kit.createdAt, validTo: null }]);
     const withoutLossCost = (rows: string[]) => rows.map((row) => row.replace(/,"unitCost":[^,}]+/, '')).sort();
     before.stock_movements = withoutLossCost(before.stock_movements);
     const after = await snapshot();
     after.stock_movements = withoutLossCost(after.stock_movements);
+    // O histórico do kit foi reconstruído (id e data novos), conferido acima.
+    delete before.kit_composition_versions;
+    delete after.kit_composition_versions;
     const differing = Object.keys(before).filter((table) => JSON.stringify(after[table]) !== JSON.stringify(before[table]));
     const detail = differing.map((table) => ({
       table,

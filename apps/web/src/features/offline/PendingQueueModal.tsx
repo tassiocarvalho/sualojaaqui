@@ -130,7 +130,8 @@ export function PendingQueueModal({ open, onClose }: { open: boolean; onClose: (
         description={
           <>
             Descartar {discarding?.label}? Antes, o sistema confere se ela já chegou ao servidor (um envio sem resposta pode ter sido
-            gravado). Se não chegou, ela é apagada deste aparelho e não será enviada. Isso não pode ser desfeito.
+            gravado). Se não chegou, ela é apagada deste aparelho e o servidor passa a recusá-la, mesmo que um envio antigo chegue
+            depois. Isso não pode ser desfeito.
           </>
         }
         confirmLabel="Descartar"

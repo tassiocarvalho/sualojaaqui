@@ -82,6 +82,11 @@ export function CashSessionsPage() {
                             {s.lateSales.count === 1 ? '1 venda chegou' : `${s.lateSales.count} vendas chegaram`} depois ({formatMoney(s.lateSales.total)})
                           </span>
                         )}
+                        {s.lateSales?.outsideShift && (
+                          <span className="block text-xs font-normal text-amber-800">
+                            {s.lateSales.outsideShift.count} fora do horário do turno ({formatMoney(s.lateSales.outsideShift.total)})
+                          </span>
+                        )}
                       </td>
                       <td className="text-right whitespace-nowrap">
                         <IconButton label="Imprimir relatório do caixa" onClick={() => void withReport(s.id, printCashReport)}>

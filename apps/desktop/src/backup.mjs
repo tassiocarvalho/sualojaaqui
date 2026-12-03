@@ -24,10 +24,11 @@ const FORMAT_VERSION = 1;
 const MAX_PARAMS = 30_000;
 
 /**
- * Colunas criadas depois que um backup foi feito. O app aplica as migrations antes de restaurar, então
- * o banco já tem a coluna, mas o arquivo antigo não traz o valor: ela ficaria no padrão (zero ou vazio),
+ * Colunas e tabelas criadas depois que um backup foi feito. O app aplica as migrations antes de restaurar,
+ * então o banco já as tem, mas o arquivo antigo não traz os valores: ficariam no padrão (zero ou vazio),
  * que não é o histórico. Para cada uma, a mesma reconstrução que a migration fez nos dados existentes.
- * Cada migration que acrescenta coluna com reconstrução deve acrescentar a sua aqui.
+ * Com `column`, roda quando as linhas do backup não têm a coluna; sem, quando o backup não tem a tabela.
+ * Cada migration que acrescenta coluna ou tabela com reconstrução deve acrescentar a sua aqui.
  */
 const RESTORE_BACKFILLS = [
   // 20261130120000_recebimentos_e_historico_financeiro
@@ -62,6 +63,17 @@ const RESTORE_BACKFILLS = [
     column: 'unitCost',
     sql: `UPDATE "stock_movements" m SET "unitCost" = p."costPrice"
           FROM "products" p WHERE p.id = m."productId" AND m.type = 'OUT_LOSS' AND m."unitCost" IS NULL`,
+  },
+  // 20261203120000_kit_versoes_e_descartes
+  {
+    table: 'kit_composition_versions',
+    sql: `INSERT INTO "kit_composition_versions" ("id", "kitId", "components", "validFrom")
+          SELECT gen_random_uuid(), p.id,
+                 jsonb_agg(jsonb_build_object('productId', k."componentId", 'quantity', k.quantity) ORDER BY k."componentId"),
+                 p."createdAt"
+          FROM "products" p JOIN "kit_components" k ON k."kitId" = p.id
+          WHERE p."isKit"
+          GROUP BY p.id, p."createdAt"`,
   },
 ];
 
@@ -250,13 +262,15 @@ export function createBackupService({ connection, log }) {
           if (!Array.isArray(rows)) throw new Error(`Backup inválido: tabela ${table}`);
           await insertRows(client, table, columns, rows);
         }
-        // Backup de uma versão anterior: reconstrói as colunas que ele não tinha.
+        // Backup de uma versão anterior: reconstrói as colunas e tabelas que ele não tinha.
         for (const { table, column, sql } of RESTORE_BACKFILLS) {
           const rows = payload.tables[table];
-          const exists = tables.get(table)?.some((c) => c.name === column);
-          if (exists && Array.isArray(rows) && rows.length > 0 && !(column in rows[0])) {
+          const missing = column
+            ? tables.get(table)?.some((c) => c.name === column) && Array.isArray(rows) && rows.length > 0 && !(column in rows[0])
+            : tables.has(table) && rows === undefined;
+          if (missing) {
             await client.query(sql);
-            log(`Restauração: ${table}.${column} reconstruída (backup de versão anterior)`);
+            log(`Restauração: ${column ? `${table}.${column}` : table} reconstruída (backup de versão anterior)`);
           }
         }
         await resetSequences(client);

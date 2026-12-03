@@ -404,8 +404,11 @@ export interface CashSession {
   closingNote: string | null;
   summary: CashSummary;
   movements: CashMovement[];
-  /** Vendas feitas sem internet que só chegaram depois do fechamento (não mudam o fechamento conferido). */
-  lateSales?: { count: number; total: number; cash: number } | null;
+  /**
+   * Vendas feitas sem internet que só chegaram depois do fechamento (não mudam o fechamento conferido).
+   * `outsideShift`: as que têm horário fora do turno (feitas depois do fechamento ou com o relógio errado).
+   */
+  lateSales?: { count: number; total: number; cash: number; outsideShift: { count: number; total: number; cash: number } | null } | null;
 }
 
 export interface CashSessionListItem {
@@ -422,7 +425,7 @@ export interface CashSessionListItem {
   expectedCash: number | null;
   countedCash: number | null;
   difference: number | null;
-  lateSales?: { count: number; total: number } | null;
+  lateSales?: { count: number; total: number; outsideShift: { count: number; total: number } | null } | null;
 }
 
 export interface SaleItem {

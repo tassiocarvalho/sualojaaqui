@@ -149,6 +149,7 @@ model Product {
   returnItems      SaleReturnItem[]
   kitComponents    KitComponent[]        @relation("KitComponents")
   usedInKits       KitComponent[]        @relation("KitComponentOf")
+  kitVersions      KitCompositionVersion[]
 
   @@index([deletedAt])
   @@index([name])
@@ -167,6 +168,22 @@ model KitComponent {
   @@id([kitId, componentId])
   @@index([componentId])
   @@map("kit_components")
+}
+
+/// Cada composição que o kit já teve e quando valeu. A venda feita sem internet traz a composição que o
+/// caixa conhecia; se o kit mudou antes do envio, só é aceita uma composição que esteja aqui.
+model KitCompositionVersion {
+  id         String    @id @default(uuid()) @db.Uuid
+  kitId      String    @db.Uuid
+  kit        Product   @relation(fields: [kitId], references: [id], onDelete: Cascade)
+  /// Itens nesta versão, em ordem de id: [{ productId, quantity }].
+  components Json
+  validFrom  DateTime  @default(now())
+  /// Quando foi substituída (vazio: é a composição atual).
+  validTo    DateTime?
+
+  @@index([kitId, validFrom])
+  @@map("kit_composition_versions")
 }
 
 // ─── Movimentação de estoque (livro de registros imutável) ────────────────────
@@ -452,6 +469,21 @@ model SalePayment {
   @@index([paymentMethodId])
   @@index([settlementDays])
   @@map("sale_payments")
+}
+
+enum DiscardedOperationKind {
+  SALE
+  STOCK_MOVEMENT
+}
+
+/// Venda ou movimentação da fila do caixa que alguém descartou antes de ela ser gravada (o id é o
+/// gerado no caixa). Se o envio que tinha ficado sem resposta chegar depois, ele é recusado.
+model DiscardedOperation {
+  id          String                 @id @db.Uuid
+  kind        DiscardedOperationKind
+  discardedAt DateTime               @default(now())
+
+  @@map("discarded_operations")
 }
 
 // ─── Pós-venda: devoluções, vale-troca e fiado ────────────────────────────────

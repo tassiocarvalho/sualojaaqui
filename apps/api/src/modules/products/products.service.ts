@@ -7,6 +7,7 @@ import { catalogPage, toSkipTake } from '../../common/pagination';
 import { lockProduct, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
+import { type KitPartRef, normalizeParts, sameParts } from './domain/kit-composition';
 import { calculateIndicators, ConsumptionProfile } from './domain/replenishment';
 import { productInclude, ProductView, toProductView } from './product.view';
 import { CreateProductDto, ListProductsQueryDto, StockStatusFilter, UpdateProductDto } from './products.dto';
@@ -125,6 +126,7 @@ export class ProductsService {
         },
         include: productInclude,
       });
+      if (isKit && components?.length) await this.recordKitVersion(tx, created.id, components);
       if (initialStock > 0) {
         await tx.stockMovement.create({
           data: {
@@ -178,6 +180,7 @@ export class ProductsService {
         if (isKit && components?.length) {
           await tx.kitComponent.createMany({ data: components.map((c) => ({ kitId: id, componentId: c.productId, quantity: c.quantity })) });
         }
+        await this.recordKitVersion(tx, id, isKit ? (components ?? []) : []);
       }
       return tx.product.update({
         where: { id },
@@ -187,6 +190,21 @@ export class ProductsService {
     });
     await this.log(actor, 'product.update', id, toJson(dto));
     return toProductView(product);
+  }
+
+  /**
+   * Histórico das composições do kit (a venda offline enviada depois de o kit mudar só baixa uma
+   * composição que ele teve): encerra a versão em vigor e abre a nova. Na mesma transação que grava a
+   * composição, com o produto travado. Composição vazia (kit sem itens ou que virou produto simples) só
+   * encerra a anterior; composição igual à em vigor não grava nada.
+   */
+  private async recordKitVersion(tx: Prisma.TransactionClient, kitId: string, components: KitPartRef[]) {
+    const next = normalizeParts(components);
+    const open = await tx.kitCompositionVersion.findFirst({ where: { kitId, validTo: null }, orderBy: { validFrom: 'desc' } });
+    if (open ? next.length && sameParts(next, open.components as unknown as KitPartRef[]) : !next.length) return;
+    const now = new Date();
+    if (open) await tx.kitCompositionVersion.updateMany({ where: { kitId, validTo: null }, data: { validTo: now } });
+    if (next.length) await tx.kitCompositionVersion.create({ data: { kitId, components: toJson(next), validFrom: now } });
   }
 
   /** Envia para a lixeira: o produto some das listas mas pode ser recuperado dentro do prazo. */

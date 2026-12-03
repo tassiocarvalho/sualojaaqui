@@ -1,9 +1,9 @@
 import { toast } from 'sonner';
 
 /**
- * Resultado de descartar um registro da fila offline. Antes de apagar, o aparelho pergunta ao servidor
- * se o registro já foi gravado: um envio que ficou sem resposta (tempo esgotado, conexão caiu no meio)
- * pode ter chegado lá, e dizer "não será enviado" seria falso.
+ * Resultado de descartar um registro da fila offline. O descarte passa pelo servidor: um envio que
+ * ficou sem resposta (tempo esgotado, conexão caiu no meio) pode ter chegado lá, e dizer "não será
+ * enviado" seria falso; se não chegou, o servidor passa a recusar esse envio caso ele chegue depois.
  */
 export type DiscardResult =
   | { outcome: 'discarded' }
