@@ -17,6 +17,11 @@ export interface CartItem {
   quantity: number;
   discount: Discount | null;
   kitComponents?: SoldKitComponent[];
+  /**
+   * Valor impresso na etiqueta da balança (modo preço): é o que o cliente paga pelo item, mesmo
+   * quando o peso em 3 casas não dá exatamente esse valor. Some se a quantidade for alterada.
+   */
+  labelPrice?: number;
 }
 
 export interface RemovedItem {
@@ -44,7 +49,7 @@ export interface CartState {
 export type CartProduct = Pick<CartItem, 'productId' | 'name' | 'sku' | 'barcode' | 'unit' | 'unitPrice' | 'kitComponents'>;
 
 export type CartAction =
-  | { type: 'add'; product: CartProduct; quantity: number }
+  | { type: 'add'; product: CartProduct; quantity: number; labelPrice?: number }
   | { type: 'setQuantity'; key: string; quantity: number }
   | { type: 'remove'; key: string }
   | { type: 'select'; key: string | null }
@@ -53,7 +58,9 @@ export type CartAction =
   | { type: 'orderDiscount'; discount: Discount | null }
   | { type: 'authorize'; token: string; supervisor: string }
   | { type: 'customer'; customer: CartState['customer']; document: string | null }
-  | { type: 'reset' };
+  | { type: 'reset' }
+  /** Libera o cupom de uma venda já finalizada (só se ele ainda for o dessa venda). */
+  | { type: 'resetSale'; saleId: string };
 
 export const emptyCart = (): CartState => ({
   saleId: uuid(),
@@ -74,10 +81,11 @@ const isWeighed = (unit: Unit) => ['KG', 'G', 'L', 'ML', 'M'].includes(unit);
 export function cartReducer(state: CartState, action: CartAction): CartState {
   switch (action.type) {
     case 'add': {
-      const { product, quantity } = action;
-      const same = !isWeighed(product.unit)
-        ? state.items.find((i) => i.productId === product.productId && !i.discount && i.unitPrice === product.unitPrice &&
-          JSON.stringify(i.kitComponents) === JSON.stringify(product.kitComponents))
+      const { product, quantity, labelPrice } = action;
+      // Cada etiqueta da balança é uma linha: o valor dela vale só para aquele peso.
+      const same = !isWeighed(product.unit) && labelPrice === undefined
+        ? state.items.find((i) => i.productId === product.productId && !i.discount && i.labelPrice === undefined &&
+          i.unitPrice === product.unitPrice && JSON.stringify(i.kitComponents) === JSON.stringify(product.kitComponents))
         : undefined;
       if (same) {
         return {
@@ -86,7 +94,10 @@ export function cartReducer(state: CartState, action: CartAction): CartState {
           selectedKey: same.key,
         };
       }
-      const item: CartItem = { ...product, key: uuid(), quantity: roundQuantity(quantity), discount: null };
+      const item: CartItem = {
+        ...product, key: uuid(), quantity: roundQuantity(quantity), discount: null,
+        ...(labelPrice !== undefined && { labelPrice }),
+      };
       return { ...state, items: [...state.items, item], selectedKey: item.key };
     }
     case 'setQuantity': {
@@ -98,7 +109,12 @@ export function cartReducer(state: CartState, action: CartAction): CartState {
         quantity < current.quantity
           ? [...state.removed, { productId: current.productId, name: current.name, quantity: roundQuantity(current.quantity - quantity), at: new Date().toISOString() }]
           : state.removed;
-      return { ...state, removed, items: state.items.map((i) => (i.key === action.key ? { ...i, quantity } : i)) };
+      // Quantidade alterada à mão: a etiqueta não vale mais (o item passa a preço × quantidade).
+      return {
+        ...state,
+        removed,
+        items: state.items.map((i) => (i.key === action.key && quantity !== i.quantity ? { ...i, quantity, labelPrice: undefined } : i)),
+      };
     }
     case 'remove': {
       const index = state.items.findIndex((i) => i.key === action.key);
@@ -131,6 +147,8 @@ export function cartReducer(state: CartState, action: CartAction): CartState {
       return { ...state, customer: action.customer, customerDocument: action.document };
     case 'reset':
       return emptyCart();
+    case 'resetSale':
+      return state.saleId === action.saleId ? emptyCart() : state;
   }
 }
 

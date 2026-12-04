@@ -474,10 +474,11 @@ model SalePayment {
 enum DiscardedOperationKind {
   SALE
   STOCK_MOVEMENT
+  CASH_MOVEMENT
 }
 
-/// Venda ou movimentação da fila do caixa que alguém descartou antes de ela ser gravada (o id é o
-/// gerado no caixa). Se o envio que tinha ficado sem resposta chegar depois, ele é recusado.
+/// Venda, movimentação ou sangria/suprimento do caixa que alguém descartou antes de ser gravada (o id é
+/// o gerado no caixa). Se o envio que tinha ficado sem resposta chegar depois, ele é recusado.
 model DiscardedOperation {
   id          String                 @id @db.Uuid
   kind        DiscardedOperationKind

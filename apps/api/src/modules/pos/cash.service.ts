@@ -1,12 +1,13 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { CashMovementType, CashSessionStatus, PaymentKind, Prisma, SaleStatus } from '@prisma/client';
+import { CashMovementType, CashSessionStatus, DiscardedOperationKind, PaymentKind, Prisma, SaleStatus } from '@prisma/client';
 import { AuthUser } from '../../common/auth/auth-user';
 import { hasPermission, Permission } from '../../common/auth/permissions';
 import { toNumber } from '../../common/decimal';
 import { AppException, badRequest, ErrorCode, notFound } from '../../common/errors';
 import { toJson } from '../../common/json';
 import { Paginated, toSkipTake } from '../../common/pagination';
-import { lockCashSession, POS_TRANSACTION, transactionWithRetry } from '../../common/prisma/locks';
+import { assertNotDiscarded, markDiscarded } from '../../common/prisma/discarded';
+import { lockCashSession, lockOperation, POS_TRANSACTION, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { cashDifference, CashSummary, normalizeCashSummary, summarizeCashSession } from './domain/cash-summary';
@@ -23,6 +24,14 @@ const sessionInclude = {
 } satisfies Prisma.CashSessionInclude;
 
 type SessionWithRelations = Prisma.CashSessionGetPayload<{ include: typeof sessionInclude }>;
+
+const movementInclude = {
+  user: { select: { id: true, name: true } },
+  authorizedBy: { select: { id: true, name: true } },
+  session: { select: { terminal: true } },
+} satisfies Prisma.CashMovementInclude;
+
+type MovementWithRelations = Prisma.CashMovementGetPayload<{ include: typeof movementInclude }>;
 
 /** O Prisma fora de transação ou o cliente de uma transação aberta. */
 type Db = Prisma.TransactionClient;
@@ -83,8 +92,17 @@ export class CashService {
     return this.toView(session, await this.summarize(session));
   }
 
-  /** Sangria (retirada) ou suprimento (entrada) de dinheiro, sempre com justificativa. */
+  /**
+   * Sangria (retirada) ou suprimento (entrada) de dinheiro, sempre com justificativa. Idempotente pelo id
+   * gerado no caixa: o reenvio de um lançamento cuja resposta se perdeu devolve o que já foi gravado, e o
+   * dinheiro esperado na gaveta muda uma vez só. O reenvio não pede de novo a autorização do supervisor
+   * (ela é de uso único e já valeu para o lançamento gravado).
+   */
   async addMovement(sessionId: string, dto: CashMovementDto, user: AuthUser, token: string | undefined, ip: string) {
+    if (dto.id) {
+      const recorded = await this.prisma.cashMovement.findUnique({ where: { id: dto.id }, include: movementInclude });
+      if (recorded) return this.replayed(recorded, sessionId, dto);
+    }
     const session = await this.findOpen(sessionId);
     const label = dto.type === CashMovementType.WITHDRAWAL ? 'A sangria' : 'O suprimento';
     const authorizedById = await this.authorization.resolve(user, Permission.CASH_MOVEMENT, token, { reason: label });
@@ -92,31 +110,86 @@ export class CashService {
     // Sangria trava o caixa de forma exclusiva: duas sangrias simultâneas não passam juntas da conta
     // da gaveta, e o fechamento não acontece no meio. Suprimento só precisa que o caixa siga aberto.
     const withdrawal = dto.type === CashMovementType.WITHDRAWAL;
-    const movement = await transactionWithRetry(this.prisma, async (tx) => {
-      if ((await lockCashSession(tx, sessionId, withdrawal ? 'exclusive' : 'share')) !== CashSessionStatus.OPEN) throw cashClosed();
-      if (withdrawal) {
-        const { expectedCash } = await this.summarize(session, tx);
-        if (dto.amount > expectedCash) {
-          throw badRequest(`Sangria maior que o dinheiro esperado na gaveta (${expectedCash.toFixed(2).replace('.', ',')})`);
+    let movement: { created: MovementWithRelations; link: Awaited<ReturnType<AuditService['logInTransaction']>> | null; replay: boolean };
+    try {
+      movement = await transactionWithRetry(this.prisma, async (tx) => {
+        // Ordem das travas: o lançamento (pelo id) → caixa (ver common/prisma/locks.ts). Com o id travado,
+        // dois envios do mesmo lançamento passam um de cada vez, e o segundo encontra o primeiro gravado.
+        if (dto.id) {
+          await lockOperation(tx, dto.id);
+          await assertNotDiscarded(tx, dto.id, DiscardedOperationKind.CASH_MOVEMENT);
+          const recorded = await tx.cashMovement.findUnique({ where: { id: dto.id }, include: movementInclude });
+          if (recorded) return { created: recorded, link: null, replay: true };
         }
+        if ((await lockCashSession(tx, sessionId, withdrawal ? 'exclusive' : 'share')) !== CashSessionStatus.OPEN) throw cashClosed();
+        if (withdrawal) {
+          const { expectedCash } = await this.summarize(session, tx);
+          if (dto.amount > expectedCash) {
+            throw badRequest(`Sangria maior que o dinheiro esperado na gaveta (${expectedCash.toFixed(2).replace('.', ',')})`);
+          }
+        }
+        const created = await tx.cashMovement.create({
+          data: { id: dto.id, sessionId, type: dto.type, amount: dto.amount, reason: dto.reason, userId: user.id, authorizedById },
+          include: movementInclude,
+        });
+        const link = await this.audit.logInTransaction(tx, {
+          userId: user.id,
+          action: dto.type === CashMovementType.WITHDRAWAL ? 'cash.withdrawal' : 'cash.supply',
+          entity: 'cash',
+          entityId: sessionId,
+          details: { amount: dto.amount, reason: dto.reason, authorizedById, ...(dto.id && { movementId: dto.id }) },
+          ip,
+        });
+        return { created, link, replay: false };
+      });
+    } catch (error) {
+      // O mesmo lançamento gravado ao mesmo tempo por outro envio: devolve o que foi gravado.
+      if (dto.id && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        const recorded = await this.prisma.cashMovement.findUnique({ where: { id: dto.id }, include: movementInclude });
+        if (recorded) return this.replayed(recorded, sessionId, dto);
       }
-      const created = await tx.cashMovement.create({
-        data: { sessionId, type: dto.type, amount: dto.amount, reason: dto.reason, userId: user.id, authorizedById },
-        include: { user: { select: { id: true, name: true } }, authorizedBy: { select: { id: true, name: true } } },
-      });
-      const link = await this.audit.logInTransaction(tx, {
-        userId: user.id,
-        action: dto.type === CashMovementType.WITHDRAWAL ? 'cash.withdrawal' : 'cash.supply',
-        entity: 'cash',
-        entityId: sessionId,
-        details: { amount: dto.amount, reason: dto.reason, authorizedById },
-        ip,
-      });
-      return { created, link };
-    });
+      throw error;
+    }
 
+    if (movement.replay) return this.replayed(movement.created, sessionId, dto);
     this.audit.anchor(movement.link);
-    return { ...movement.created, amount: toNumber(movement.created.amount), terminal: session.terminal };
+    return this.movementView(movement.created, false);
+  }
+
+  /**
+   * Desiste de uma sangria ou suprimento cujo envio ficou sem resposta. Se o lançamento já foi gravado,
+   * nada é descartado e a resposta diz isso (para desfazer, lança-se o contrário). Senão, o id fica
+   * marcado e o envio atrasado, se chegar depois, é recusado: a gaveta não muda sem ninguém saber.
+   */
+  async discardMovement(id: string, user: AuthUser, ip: string) {
+    const { result, link } = await transactionWithRetry(this.prisma, async (tx) => {
+      await lockOperation(tx, id);
+      const recorded = await tx.cashMovement.findUnique({ where: { id }, include: movementInclude });
+      if (recorded) return { result: { recorded: true, movement: this.movementView(recorded, true) }, link: null };
+      const fresh = await markDiscarded(tx, id, DiscardedOperationKind.CASH_MOVEMENT);
+      const link = fresh
+        ? await this.audit.logInTransaction(tx, { userId: user.id, action: 'cash.movement-discard', entity: 'cash', entityId: id, ip })
+        : null;
+      return { result: { recorded: false, movement: null }, link };
+    });
+    this.audit.anchor(link);
+    return result;
+  }
+
+  /** Lançamento já gravado devolvido a um reenvio: precisa ser o mesmo (caixa, tipo e valor). */
+  private replayed(recorded: MovementWithRelations, sessionId: string, dto: CashMovementDto) {
+    const same =
+      recorded.sessionId === sessionId && recorded.type === dto.type && Math.round(toNumber(recorded.amount) * 100) === Math.round(dto.amount * 100);
+    if (!same) {
+      throw new AppException(HttpStatus.CONFLICT, 'Este lançamento já foi registrado com outros dados. Confira as sangrias e suprimentos do caixa.', ErrorCode.CONFLICT);
+    }
+    return this.movementView(recorded, true);
+  }
+
+  /** duplicated: o lançamento já estava gravado (reenvio), nada foi lançado agora. */
+  private movementView(movement: MovementWithRelations, duplicated: boolean) {
+    const { session, ...rest } = movement;
+    return { ...rest, amount: toNumber(movement.amount), terminal: session.terminal, duplicated };
   }
 
   /** Fecha o turno: congela o resumo e a diferença entre o dinheiro contado e o esperado. */

@@ -49,7 +49,9 @@ export function saleReceipt(
 
   for (const item of sale.items) {
     doc.wrapped(`${String(item.position).padStart(3, '0')} ${item.productName}`);
-    doc.pair(`    ${quantity(item.quantity)} ${item.unit} x ${money(item.unitPrice)}`, money(item.quantity * item.unitPrice));
+    // Valor do item como foi cobrado (o total gravado mais o desconto dele), e não preço × quantidade
+    // refeito aqui: na etiqueta da balança no modo preço, o valor impresso é o que vale.
+    doc.pair(`    ${quantity(item.quantity)} ${item.unit} x ${money(item.unitPrice)}`, money(Math.round((item.total + item.discount) * 100) / 100));
     if (item.discount > 0) doc.pair('    Desconto', `-${money(item.discount)}`);
   }
 

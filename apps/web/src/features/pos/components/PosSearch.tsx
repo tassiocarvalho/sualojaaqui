@@ -12,7 +12,8 @@ import { findByCode, findByScaleCode, searchProducts } from '../../stock/Product
 const MULTIPLIER = /^(\d+(?:[.,]\d{1,3})?)\s*[*xX]\s*(.+)$/;
 
 interface PosSearchProps {
-  onAdd: (product: CatalogItem, quantity: number) => void;
+  /** labelPrice: valor impresso na etiqueta da balança (modo preço), que é o que o cliente paga. */
+  onAdd: (product: CatalogItem, quantity: number, labelPrice?: number) => void;
   onNotFound: (message: string) => void;
   /** Setas sem sugestões abertas movem a seleção dos itens do cupom. */
   onNavigate: (delta: number) => void;
@@ -63,10 +64,11 @@ export const PosSearch = forwardRef<HTMLInputElement, PosSearchProps>(({ onAdd, 
       const label = parseScaleLabel(query, scale);
       const weighed = label ? await findByScaleCode(label.scaleCode) : null;
       if (label && weighed) {
+        // Modo preço: o peso sai do valor impresso, e o item vale exatamente o que a etiqueta diz.
         const qty = label.weightKg ?? quantityForPrice(label.priceCents!, weighed.salePrice);
         setTerm('');
         setHighlight(0);
-        if (qty > 0) onAdd(weighed, qty);
+        if (qty > 0) onAdd(weighed, qty, label.priceCents === null ? undefined : label.priceCents / 100);
         else onNotFound(`"${weighed.name}" está sem preço de venda`);
         return;
       }

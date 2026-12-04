@@ -19,6 +19,8 @@ const FILE_PATTERN = /^vl-estoque-(\d{4}-\d{2}-\d{2})\.vlbak$/;
 /** Formato anterior, sem criptografia: só lido na restauração e apagado depois do primeiro backup protegido. */
 const LEGACY_PATTERN = /^vl-estoque-(\d{4}-\d{2}-\d{2})\.json\.gz$/;
 const KEEP_DAYS = 30;
+/** Backups conferidos de antes de cada atualização do banco: ficam os últimos. */
+const KEEP_PRE_UPDATE = 5;
 const FORMAT_VERSION = 1;
 /** Parâmetros por INSERT em lote (o limite do PostgreSQL é 65.535). */
 const MAX_PARAMS = 30_000;
@@ -155,13 +157,11 @@ export function createBackupService({ connection, log }) {
     return tables;
   }
 
-  async function backup(dir, recoveryKey) {
-    if (!recoveryKey) throw new Error('Backup sem chave de recuperação');
-    const startedAt = Date.now();
-    const data = await withClient(async (client) => {
+  /** Todas as tabelas, lidas num único instantâneo consistente do banco. */
+  async function readAll() {
+    return withClient(async (client) => {
       const tables = await describeTables(client);
       const result = {};
-      // Leitura num único instantâneo consistente do banco.
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
       try {
         for (const table of tables.keys()) {
@@ -172,14 +172,24 @@ export function createBackupService({ connection, log }) {
       }
       return result;
     });
+  }
+
+  /** Grava num temporário e renomeia: o Drive nunca sincroniza um arquivo pela metade. */
+  function writeBackupFile(target, data, recoveryKey) {
+    const payload = { format: FORMAT_VERSION, app: 'vl-estoque', createdAt: new Date().toISOString(), tables: data };
+    writeFileSync(`${target}.tmp`, encryptBackup(gzipSync(JSON.stringify(payload)), recoveryKey));
+    renameSync(`${target}.tmp`, target);
+  }
+
+  async function backup(dir, recoveryKey) {
+    if (!recoveryKey) throw new Error('Backup sem chave de recuperação');
+    const startedAt = Date.now();
+    const data = await readAll();
 
     mkdirSync(dir, { recursive: true });
     const day = new Date().toLocaleDateString('sv-SE'); // AAAA-MM-DD no fuso local
     const target = join(dir, `vl-estoque-${day}.vlbak`);
-    const payload = { format: FORMAT_VERSION, app: 'vl-estoque', createdAt: new Date().toISOString(), tables: data };
-    // Grava num temporário e renomeia: o Drive nunca sincroniza um arquivo pela metade.
-    writeFileSync(`${target}.tmp`, encryptBackup(gzipSync(JSON.stringify(payload)), recoveryKey));
-    renameSync(`${target}.tmp`, target);
+    writeBackupFile(target, data, recoveryKey);
 
     // Os backups do formato antigo ficam legíveis por quem acessa o Drive: saem assim que existe um protegido.
     const cutoff = Date.now() - KEEP_DAYS * 24 * 60 * 60 * 1000;
@@ -196,6 +206,60 @@ export function createBackupService({ connection, log }) {
     const rows = Object.values(data).reduce((sum, list) => sum + list.length, 0);
     log(`Backup salvo em ${target} (${rows} registros, ${Date.now() - startedAt} ms)`);
     return target;
+  }
+
+  /**
+   * Backup conferido, feito antes de atualizar o banco: grava, abre o arquivo de volta com a chave e
+   * compara, tabela por tabela, o conteúdo com o que foi lido do banco. Se não conferir, o arquivo não
+   * protege nada e quem chama não atualiza. Ficam os últimos KEEP_PRE_UPDATE nesta pasta.
+   */
+  async function verifiedBackup(dir, recoveryKey, fileName) {
+    if (!recoveryKey) throw new Error('Backup sem chave de recuperação');
+    const startedAt = Date.now();
+    const data = await readAll();
+    mkdirSync(dir, { recursive: true });
+    const target = join(dir, fileName);
+    writeBackupFile(target, data, recoveryKey);
+
+    const saved = readBackup(target, recoveryKey).tables;
+    const tables = Object.keys(data);
+    const differing = tables.filter((table) => JSON.stringify(saved[table]) !== JSON.stringify(data[table]));
+    if (differing.length || Object.keys(saved).length !== tables.length) {
+      throw new Error(`O backup gravado não confere com o banco (${differing.join(', ') || 'lista de tabelas'})`);
+    }
+
+    const older = readdirSync(dir)
+      .filter((name) => name.endsWith('.vlbak') && name !== fileName)
+      .map((name) => ({ path: join(dir, name), modifiedAt: statSync(join(dir, name)).mtimeMs }))
+      .sort((a, b) => b.modifiedAt - a.modifiedAt);
+    for (const old of older.slice(KEEP_PRE_UPDATE - 1)) {
+      try {
+        unlinkSync(old.path);
+      } catch (error) {
+        log(`Não foi possível apagar ${old.path}: ${error}`);
+      }
+    }
+    const rows = tables.reduce((sum, table) => sum + data[table].length, 0);
+    log(`Backup conferido salvo em ${target} (${tables.length} tabelas, ${rows} registros, ${Date.now() - startedAt} ms)`);
+    return { file: target, tables: tables.length, rows };
+  }
+
+  /**
+   * Atualizações do banco (migrations) que esta versão traz e que o banco ainda não tem, incluindo uma
+   * que falhou no meio numa tentativa anterior. Banco sem a tabela de migrations: todas.
+   */
+  async function pendingMigrations(migrationsDir) {
+    const available = readdirSync(migrationsDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+    return withClient(async (client) => {
+      const { rows: [{ present }] } = await client.query(`SELECT to_regclass('public._prisma_migrations') IS NOT NULL AS present`);
+      if (!present) return available;
+      const { rows } = await client.query('SELECT migration_name FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL');
+      const applied = new Set(rows.map((row) => row.migration_name));
+      return available.filter((name) => !applied.has(name));
+    });
   }
 
   /** Insere as linhas em lotes (uma ida ao banco a cada várias centenas de linhas, não uma por linha). */
@@ -284,5 +348,5 @@ export function createBackupService({ connection, log }) {
     return payload.createdAt;
   }
 
-  return { backup, restore };
+  return { backup, verifiedBackup, pendingMigrations, restore };
 }

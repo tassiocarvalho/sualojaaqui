@@ -28,7 +28,12 @@ describe('paridade do cálculo: navegador × servidor', () => {
 
     for (let i = 0; i < 2000; i++) {
       const items = Array.from({ length: 1 + Math.floor(next() * 6) }, () => {
-        const item = { quantity: quantity(), unitPrice: price() };
+        const item: { quantity: number; unitPrice: number; labelPrice?: number } = { quantity: quantity(), unitPrice: price() };
+        // Etiqueta da balança (modo preço): às vezes dentro da folga de meio grama, às vezes fora (recusada).
+        if (next() < 0.25) {
+          const unitCents = Math.round(item.unitPrice * 100);
+          item.labelPrice = Math.max(Math.round(unitCents * item.quantity + (next() - 0.5) * (unitCents / 500)), 0) / 100;
+        }
         return { ...item, discount: discount(item.unitPrice * item.quantity) };
       });
       const order = discount(10);

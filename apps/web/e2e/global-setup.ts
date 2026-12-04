@@ -1,7 +1,7 @@
 import type { FullConfig } from '@playwright/test';
 import type EmbeddedPostgres from 'embedded-postgres';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { arch, platform, tmpdir } from 'node:os';
@@ -85,8 +85,27 @@ export default async function globalSetup(_config: FullConfig) {
     const { default: Embedded } = await import('embedded-postgres');
     cluster = new Embedded({ databaseDir: join(dir, 'data'), user: 'teste', password: 'teste-e2e-123', port, persistent: false, onLog: () => {} });
     await cluster.initialise();
-    await cluster.start();
-    await cluster.createDatabase('sualojaaqui_e2e');
+    // Pelo pg_ctl, como o app desktop: o postgres.exe chamado direto se recusa a rodar como administrador no Windows.
+    const { pg_ctl: pgCtl } = await import(`@embedded-postgres/${platform() === 'win32' ? 'windows' : platform()}-${arch()}`);
+    const logFile = join(dir, 'postgres.log');
+    try {
+      execFileSync(pgCtl, ['start', '-D', join(dir, 'data'), '-w', '-t', '60', '-l', logFile, '-o', `-p ${port} -c listen_addresses=127.0.0.1`], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+    } catch (error) {
+      const log = existsSync(logFile) ? readFileSync(logFile, 'utf8').slice(-4000) : '';
+      throw new Error(`O PostgreSQL dos testes não ligou: ${(error as Error).message}
+${log}`, { cause: error });
+    }
+    // Pelo driver: o createDatabase() da biblioteca só funciona com o servidor ligado por ela.
+    const admin = new pg.Client({ host: '127.0.0.1', port, user: 'teste', password: 'teste-e2e-123', database: 'postgres' });
+    await admin.connect();
+    try {
+      await admin.query('CREATE DATABASE sualojaaqui_e2e');
+    } finally {
+      await admin.end();
+    }
     url = `postgresql://teste:teste-e2e-123@127.0.0.1:${port}/sualojaaqui_e2e?schema=public`;
   }
 

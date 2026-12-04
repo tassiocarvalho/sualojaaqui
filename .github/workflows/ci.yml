@@ -1,6 +1,7 @@
 # Roda a cada push e pull request: lint, typecheck, testes de unidade, testes de integração
-# (API + PostgreSQL), testes no navegador (Playwright) e, no Windows, a atualização de uma loja na 1.3.1
-# com o PostgreSQL que vai no instalador e a geração do instalador (guardado como artefato do CI).
+# (API + PostgreSQL), testes no navegador (Playwright) e, no Windows, a homologação do instalador:
+# o instalador é gerado, instalado e testado (instalação nova, atualização de uma loja na 1.3.1 com
+# backup conferido antes, reinstalação por cima), e esse mesmo arquivo fica guardado como artefato.
 name: CI
 
 on:
@@ -104,9 +105,9 @@ jobs:
           retention-days: 7
 
   windows:
-    name: Windows (atualização da 1.3.1 e instalador)
+    name: Windows (instalador homologado: instalação nova e atualização da 1.3.1)
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -116,18 +117,82 @@ jobs:
       - run: npm ci
       - run: npx prisma generate --schema apps/api/prisma/schema.prisma
       - run: npm test
-      # Sem TEST_DATABASE_URL: os testes sobem o PostgreSQL embutido, o mesmo que vai no instalador.
-      # Atualização de uma loja na 1.3.1 (migrations que faltam sobre os dados dela) e backup/restauração.
+      # Sem TEST_DATABASE_URL: os testes sobem o PostgreSQL embutido, o mesmo que vai no instalador
+      # (ligado pelo pg_ctl: o usuário do runner é administrador, e o postgres.exe chamado direto se recusa a rodar).
       - name: Atualização da 1.3.1 e backup no Windows
         run: npm run test:integration -w @vl/api -- test/integration/atualizacao-1.3.1.spec.ts test/integration/backup.spec.ts
+
+      # Homologação do instalador: o MESMO arquivo que fica guardado como artefato é instalado e testado.
       - name: Gerar o instalador
-        if: github.event_name != 'pull_request'
         run: npm run dist -w @vl/desktop
-      - name: Guardar o instalador
-        if: github.event_name != 'pull_request'
+      - name: Instalar o instalador gerado (instalação silenciosa)
+        shell: pwsh
+        run: |
+          $setup = @(Get-ChildItem apps/desktop/release -Filter 'VL-Estoque-Setup-*.exe')
+          if ($setup.Count -ne 1) { throw "Esperava um instalador em apps/desktop/release, encontrei $($setup.Count)" }
+          $setup = $setup[0].FullName
+          (Get-FileHash $setup -Algorithm SHA256).Hash | Set-Content -Encoding ascii apps/desktop/release/SHA256.txt
+          $dir = Join-Path $env:RUNNER_TEMP 'vl-estoque-app'
+          $install = Start-Process -FilePath $setup -ArgumentList '/S', "/D=$dir" -PassThru
+          $null = $install.Handle # sem abrir o handle logo, o PowerShell perde o código de saída
+          if (-not $install.WaitForExit(600000)) { $install.Kill(); throw 'O instalador não terminou em 10 minutos' }
+          if ($install.ExitCode -ne 0) { throw "O instalador terminou com código $($install.ExitCode)" }
+          $exe = Join-Path $dir 'VL Estoque.exe'
+          if (-not (Test-Path $exe)) { throw "A instalação não deixou o executável em $exe" }
+          "SETUP=$setup" >> $env:GITHUB_ENV
+          "APP_DIR=$dir" >> $env:GITHUB_ENV
+          "APP_EXE=$exe" >> $env:GITHUB_ENV
+          Get-Process 'VL Estoque' -ErrorAction SilentlyContinue | Stop-Process -Force
+      - name: Instalação nova (computador sem dados da loja)
+        shell: pwsh
+        run: |
+          . apps/desktop/scripts/ci-verificar.ps1
+          $report = Invoke-Verificacao -Name 'limpa'
+          node apps/desktop/scripts/verificar-atualizacao.mjs --report $report --clean
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Atualização de uma loja na 1.3.1 (backup conferido antes de atualizar)
+        shell: pwsh
+        run: |
+          . apps/desktop/scripts/ci-verificar.ps1
+          $root = Join-Path $env:RUNNER_TEMP 'loja-1.3.1'
+          $expected = Join-Path $env:RUNNER_TEMP 'loja-1.3.1-esperado.json'
+          node apps/desktop/scripts/loja-1.3.1.mjs --data-root (Join-Path $root 'VLEstoque') --expected $expected
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $report = Invoke-Verificacao -Name 'loja-1.3.1' -Root $root
+          node apps/desktop/scripts/verificar-atualizacao.mjs --report $report --expected $expected
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # A abertura seguinte já não tem o que atualizar: nenhum backup de atualização a mais.
+          $again = Invoke-Verificacao -Name 'loja-1.3.1-de-novo' -Root $root
+          node apps/desktop/scripts/verificar-atualizacao.mjs --report $again --expected $expected --no-update
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Instalar de novo por cima (atualização do programa instalado)
+        shell: pwsh
+        run: |
+          . apps/desktop/scripts/ci-verificar.ps1
+          $install = Start-Process -FilePath $env:SETUP -ArgumentList '/S', "/D=$env:APP_DIR" -PassThru
+          $null = $install.Handle
+          if (-not $install.WaitForExit(600000)) { $install.Kill(); throw 'O instalador não terminou em 10 minutos' }
+          if ($install.ExitCode -ne 0) { throw "O instalador terminou com código $($install.ExitCode)" }
+          Get-Process 'VL Estoque' -ErrorAction SilentlyContinue | Stop-Process -Force
+          $report = Invoke-Verificacao -Name 'reinstalada' -Root (Join-Path $env:RUNNER_TEMP 'loja-1.3.1')
+          node apps/desktop/scripts/verificar-atualizacao.mjs --report $report --expected (Join-Path $env:RUNNER_TEMP 'loja-1.3.1-esperado.json') --no-update
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Relatórios e logs da homologação
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: homologacao-windows
+          path: |
+            ${{ runner.temp }}/verificacao-*.json
+            ${{ runner.temp }}/*/VLEstoque/logs/
+          retention-days: 14
+          if-no-files-found: ignore
+      - name: Guardar o instalador homologado
         uses: actions/upload-artifact@v4
         with:
           name: instalador-windows
-          path: apps/desktop/release/*.exe
+          path: |
+            apps/desktop/release/*.exe
+            apps/desktop/release/SHA256.txt
           retention-days: 14
           if-no-files-found: error

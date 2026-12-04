@@ -71,6 +71,17 @@ class CashController {
     return this.cash.addMovement(id, dto, user, token, ip);
   }
 
+  /**
+   * Desiste de uma sangria ou suprimento cujo envio ficou sem resposta. Se já foi gravado, nada é
+   * descartado e a resposta traz o lançamento; senão, o envio atrasado será recusado.
+   */
+  @Post('movements/:movementId/discard')
+  @HttpCode(200)
+  @RequirePermissions(Permission.POS_SELL)
+  discardMovement(@Param('movementId', ParseUUIDPipe) movementId: string, @CurrentUser() user: AuthUser, @ClientIp() ip: string) {
+    return this.cash.discardMovement(movementId, user, ip);
+  }
+
   @Post(':id/close')
   @HttpCode(200)
   @RequirePermissions(Permission.POS_SELL)

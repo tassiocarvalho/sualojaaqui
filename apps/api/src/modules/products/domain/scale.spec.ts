@@ -38,15 +38,15 @@ describe('etiqueta de balança', () => {
     expect(parseScaleLabel('2004200015870', PRICE)).toBeNull(); // dígito verificador errado
   });
 
-  it('quantidade que faz o total bater com o preço da etiqueta', () => {
+  it('peso da etiqueta no modo preço', () => {
     // Até R$ 10/kg cada grama vale menos de 1 centavo: sempre existe um peso que bate exatamente.
     const exact = quantityForPrice(487, 9.99);
     expect(Math.round(999 * exact)).toBe(487);
-    // Produto caro (R$ 39,90/kg): cada grama soma ~4 centavos e nenhum peso dá R$ 15,87;
-    // fica o maior peso que não passa do preço da etiqueta (0,397 kg = R$ 15,84).
-    const close = quantityForPrice(1587, 39.9);
-    expect(close).toBe(0.397);
-    expect(Math.round(3990 * close)).toBeLessThanOrEqual(1587);
+    // Produto caro (R$ 39,90/kg): cada grama soma ~4 centavos e nenhum peso dá R$ 15,87.
+    // Fica o peso mais próximo (0,398 kg); o valor cobrado é o da etiqueta (ver o cálculo da venda).
+    expect(quantityForPrice(1587, 39.9)).toBe(0.398);
+    // R$ 83,00/kg e etiqueta de R$ 10,01: 0,121 kg (e não 0,120 kg = R$ 9,96).
+    expect(quantityForPrice(1001, 83)).toBe(0.121);
   });
 
   it('normaliza o código (sem zeros à esquerda)', () => {

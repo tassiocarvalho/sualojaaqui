@@ -34,6 +34,11 @@ export enum Permission {
   POS_RETURN = 'pos:return',
   /** Liberar fiado acima do limite ou de cliente com parcela vencida. */
   POS_CREDIT = 'pos:credit',
+  /**
+   * Registrar uma venda da fila do caixa que o servidor recusou (comprovante do operador vencido,
+   * cliente apagado, kit alterado): a venda aconteceu e foi paga, e o gerente atesta.
+   */
+  SALE_RECONCILE = 'sale:reconcile',
 
   // ─── Clientes ───
   CUSTOMER_READ = 'customer:read',
@@ -74,6 +79,7 @@ const MANAGER: Permission[] = [
   Permission.POS_CANCEL,
   Permission.POS_RETURN,
   Permission.POS_CREDIT,
+  Permission.SALE_RECONCILE,
   Permission.CASH_MOVEMENT,
   Permission.SALES_READ,
   Permission.REPORT_READ,
@@ -101,5 +107,6 @@ export const AUTHORIZABLE_PERMISSIONS = [
   Permission.CASH_MOVEMENT,
   Permission.POS_RETURN,
   Permission.POS_CREDIT,
+  Permission.SALE_RECONCILE,
 ] as const;
 export type AuthorizablePermission = (typeof AUTHORIZABLE_PERMISSIONS)[number];

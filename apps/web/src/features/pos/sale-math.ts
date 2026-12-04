@@ -28,12 +28,25 @@ export interface LineInput {
   quantity: number;
   unitPrice: number;
   discount?: Discount | null;
+  /** Valor impresso na etiqueta da balança (modo preço): é o que o cliente paga pelo item. */
+  labelPrice?: number | null;
+}
+
+/** Valor bruto do item: preço × quantidade ou, com etiqueta da balança no modo preço, o valor impresso. */
+export function itemGrossCents(item: Pick<LineInput, 'quantity' | 'unitPrice' | 'labelPrice'>): number {
+  const unitCents = toCents(item.unitPrice);
+  if (item.labelPrice === undefined || item.labelPrice === null) return Math.round(unitCents * item.quantity);
+  const labelCents = toCents(item.labelPrice);
+  if (!(labelCents > 0) || Math.abs(unitCents * item.quantity - labelCents) > unitCents / 2000 + 1) {
+    throw new SaleRuleError('O valor da etiqueta da balança não confere com o peso e o preço do produto');
+  }
+  return labelCents;
 }
 
 export function calculateSale(items: LineInput[], orderDiscount?: Discount | null) {
   let maxDiscountPercent = 0;
   const lines = items.map((item) => {
-    const grossCents = Math.round(toCents(item.unitPrice) * item.quantity);
+    const grossCents = itemGrossCents(item);
     const itemDiscount = discountCents(grossCents, item.discount);
     maxDiscountPercent = Math.max(maxDiscountPercent, percentOf(itemDiscount, grossCents));
     return { grossCents, discountCents: itemDiscount, totalCents: grossCents - itemDiscount };

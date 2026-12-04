@@ -18,7 +18,7 @@ import { ThemeToggle } from '@/components/layout/AppLayout';
 import { Button } from '@/components/ui/Button';
 import { LoadingState } from '@/components/ui/Display';
 import { ConfirmDialog, Modal } from '@/components/ui/Modal';
-import { ApiError, errorMessage, http, isCanceled, isNetworkError } from '@/lib/api';
+import { ApiError, errorMessage, http, isCanceled } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { formatMoney, formatNumber, formatQuantity } from '@/lib/format';
 import { ROLE_LABELS, UNIT_SHORT } from '@/lib/labels';
@@ -29,8 +29,8 @@ import { useAuth } from '../auth/AuthProvider';
 import { useSupervisorAuthorization } from '../auth/SupervisorAuthProvider';
 import { useBranding } from '../branding/BrandingProvider';
 import { downloadAll } from '../offline/download-all';
-import { customersCache, type CachedCustomer, type CatalogItem, type SalePayload } from '../offline/offline-store';
-import { useOffline } from '../offline/OfflineProvider';
+import { customersCache, salesOutbox, type CachedCustomer, type CatalogItem, type PendingSale, type SalePayload } from '../offline/offline-store';
+import { LocalSaveError, useOffline } from '../offline/OfflineProvider';
 import { PendingQueueModal } from '../offline/PendingQueueModal';
 import { usePaymentMethods } from '../payment-methods/api';
 import { usePrinter } from '../printing/usePrinter';
@@ -150,7 +150,7 @@ export function PosPage() {
   const queryClient = useQueryClient();
   const { user, can, loginWithPin } = useAuth();
   const { branding, logo } = useBranding();
-  const { online, pendingSales, enqueueSale, refreshCatalog } = useOffline();
+  const { online, pendingSales, submitSale, refreshCatalog } = useOffline();
   const requestAuthorization = useSupervisorAuthorization();
   const printer = usePrinter();
   const { data: paymentMethods = [] } = usePaymentMethods();
@@ -181,6 +181,36 @@ export function PosPage() {
   useEffect(() => {
     const timer = setInterval(() => setClock(new Date()), 30_000);
     return () => clearInterval(timer);
+  }, []);
+
+  // Cupom que voltou para a tela depois de o programa fechar: se a venda já tinha sido finalizada (está
+  // guardada na fila deste aparelho ou já gravada no servidor), ela não pode ser passada de novo.
+  const restoredSaleId = useRef(cart.items.length > 0 ? cart.saleId : null);
+  useEffect(() => {
+    const saleId = restoredSaleId.current;
+    if (!saleId) return;
+    let canceled = false;
+    const finished = (title: string, description: string) => {
+      if (canceled) return;
+      dispatch({ type: 'resetSale', saleId });
+      toast.info(title, { description, duration: Infinity });
+    };
+    void (async () => {
+      const saved = await salesOutbox.get(saleId).catch(() => undefined);
+      if (saved) {
+        return finished(
+          'A venda anterior foi finalizada antes de o sistema fechar',
+          `A venda de ${formatMoney(saved.total)} está guardada neste computador e é conferida com o servidor; o resultado aparece em seguida.`,
+        );
+      }
+      const recorded = await http.get<Sale>(`/sales/${saleId}`).catch(() => null);
+      if (recorded?.id === saleId) {
+        finished(`A venda nº ${recorded.number} já está registrada`, 'Ela foi finalizada antes de o sistema fechar. O cupom foi liberado para a próxima venda.');
+      }
+    })();
+    return () => {
+      canceled = true;
+    };
   }, []);
   // Preços, saldos e clientes frescos no aparelho ao abrir o caixa (base para vender offline).
   const canReadCustomers = can(P.CUSTOMER_READ);
@@ -224,7 +254,7 @@ export function PosPage() {
 
   // ─── Itens ───────────────────────────────────────────────────────────────────
 
-  const addProduct = (product: CatalogItem, quantity: number) => {
+  const addProduct = (product: CatalogItem, quantity: number, labelPrice?: number) => {
     if (product.isKit && !product.components?.length) {
       toast.error(`Atualize o catálogo para conferir a composição de "${product.name}".`);
       return;
@@ -248,6 +278,7 @@ export function PosPage() {
     dispatch({
       type: 'add',
       quantity,
+      labelPrice,
       product: {
         productId: product.id, name: product.name, sku: product.sku, barcode: product.barcode, unit: product.unit, unitPrice: product.salePrice,
         kitComponents: product.components?.map(({ productId, quantity }) => ({ productId, quantity }))
@@ -314,6 +345,7 @@ export function PosPage() {
       occurredAt: new Date().toISOString(),
       items: cart.items.map((i) => ({
         productId: i.productId, quantity: i.quantity, unitPrice: i.unitPrice, discount: i.discount ?? undefined, kitComponents: i.kitComponents,
+        labelPrice: i.labelPrice,
       })),
       orderDiscount: cart.orderDiscount ?? undefined,
       payments: payments.map((p) => ({ methodId: p.methodId, amount: p.amount, storeCreditId: p.storeCreditId, installments: p.installments })),
@@ -321,27 +353,33 @@ export function PosPage() {
       customerDocument: cart.customerDocument ?? undefined,
       removedItems: cart.removed.length ? cart.removed : undefined,
     };
+    // A venda (itens, pagamentos e o comprovante de quem vendeu) fica gravada neste aparelho antes do envio.
+    const record: PendingSale = {
+      id: payload.id,
+      operatorId: user.id,
+      payload: { ...payload, operatorToken: operatorProof?.token },
+      authorizationToken: cart.authorization?.token,
+      total: fromCents(totals.totalCents),
+    };
     const headers = cart.authorization ? { 'X-Supervisor-Token': cart.authorization.token } : undefined;
     try {
-      // Sem resposta em 15 s, a venda vai para a fila offline: o cliente não fica esperando no balcão.
+      // Sem resposta em 15 s, a venda fica na fila: o cliente não fica esperando no balcão.
       // Seguro mesmo se o servidor gravou: o id da venda é o mesmo e o reenvio não duplica.
-      const result = await http.post<{ sale: Sale }>('/sales', payload, { headers, timeoutMs: SALE_TIMEOUT_MS });
-      completeSale(result.sale, false);
-    } catch (error) {
-      if (isNetworkError(error)) {
-        try {
-          await enqueueSale({
-            id: payload.id,
-            operatorId: user.id,
-            payload: { ...payload, operatorToken: operatorProof?.token },
-            authorizationToken: cart.authorization?.token,
-            total: fromCents(totals.totalCents),
+      const result = await submitSale(record, { headers, timeoutMs: SALE_TIMEOUT_MS });
+      if (result.outcome === 'recorded') {
+        if (result.duplicated) {
+          toast.info(`Esta venda já estava registrada (nº ${result.sale.number})`, {
+            description: 'Um envio anterior dela tinha chegado ao servidor. Nada foi lançado em dobro.',
           });
-        } catch {
-          toast.error('Não foi possível salvar a venda neste aparelho. Confira o armazenamento e tente novamente.');
-          return;
         }
+        completeSale(result.sale, false);
+      } else {
         completeSale(offlineSale(payload, cart, session, { id: user.id, name: user.name }, paymentMethods), true);
+      }
+    } catch (error) {
+      if (error instanceof LocalSaveError) {
+        beep('error');
+        toast.error(error.message);
       } else if (error instanceof ApiError && error.code === 'CASH_CLOSED') {
         toast.error('Este caixa foi fechado. Abra um novo caixa para continuar.');
         setModal(null);
@@ -573,6 +611,7 @@ export function PosPage() {
                             <p className="font-medium text-slate-900">{item.name}</p>
                             <p className="text-xs text-slate-500">
                               {item.sku}
+                              {item.labelPrice !== undefined && <span className="ml-2">preço da etiqueta</span>}
                               {line && line.discountCents > 0 && (
                                 <span className="ml-2 font-medium text-emerald-700">desconto −{formatMoney(fromCents(line.discountCents))}</span>
                               )}
@@ -804,7 +843,17 @@ export function PosPage() {
         session={session}
         onClose={closeModal}
         onDone={(movement) => {
-          toast.success(`${movement.type === 'WITHDRAWAL' ? 'Sangria' : 'Suprimento'} de ${formatMoney(movement.amount)} registrado`);
+          const withdrawal = movement.type === 'WITHDRAWAL';
+          const label = `${withdrawal ? 'Sangria' : 'Suprimento'} de ${formatMoney(movement.amount)}`;
+          if (movement.duplicated) {
+            // O envio anterior tinha chegado (só a resposta se perdeu): nada foi lançado de novo.
+            toast.info(`${label} já estava ${withdrawal ? 'registrada' : 'registrado'}`, {
+              description: 'Nada foi lançado de novo. Para desfazer, lance o contrário (sangria ou suprimento).',
+              duration: 15_000,
+            });
+          } else {
+            toast.success(`${label} ${withdrawal ? 'registrada' : 'registrado'}`);
+          }
           void printer.printCashMovement(movement);
           void queryClient.invalidateQueries({ queryKey: cashKey(terminal) });
           closeModal();

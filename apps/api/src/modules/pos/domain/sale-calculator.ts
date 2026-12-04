@@ -5,6 +5,7 @@
  * Quantidades têm até 3 casas (venda por quilo).
  *
  *   total do item  = preço × quantidade − desconto do item
+ *                    (etiqueta da balança no modo preço: o valor impresso − desconto do item)
  *   subtotal       = Σ totais dos itens
  *   total da venda = subtotal − desconto no total
  *   troco          = pago − total   (só pode sair de forma que aceita troco, como o dinheiro)
@@ -22,6 +23,8 @@ export interface SaleItemInput {
   quantity: number;
   unitPrice: number;
   discount?: Discount | null;
+  /** Valor impresso na etiqueta da balança (modo preço): é o que o cliente paga pelo item. */
+  labelPrice?: number | null;
 }
 
 export interface CalculatedItem {
@@ -61,6 +64,22 @@ export function discountCents(baseCents: number, discount?: Discount | null): nu
 
 const percentOf = (partCents: number, baseCents: number) => (baseCents > 0 ? (partCents / baseCents) * 100 : 0);
 
+/**
+ * Valor bruto do item. Com etiqueta da balança no modo preço, é o valor impresso: o peso (3 casas)
+ * nem sempre dá exatamente esse valor (produto caro: cada grama vale mais de 1 centavo), e o cliente
+ * paga o que está na etiqueta. O peso precisa conferir com ele (meio grama de folga mais o
+ * arredondamento): etiqueta que não confere não é deste produto nem deste peso.
+ */
+export function itemGrossCents(item: Pick<SaleItemInput, 'quantity' | 'unitPrice' | 'labelPrice'>): number {
+  const unitCents = toCents(item.unitPrice);
+  if (item.labelPrice === undefined || item.labelPrice === null) return Math.round(unitCents * item.quantity);
+  const labelCents = toCents(item.labelPrice);
+  if (!(labelCents > 0) || Math.abs(unitCents * item.quantity - labelCents) > unitCents / 2000 + 1) {
+    throw new SaleRuleError('O valor da etiqueta da balança não confere com o peso e o preço do produto');
+  }
+  return labelCents;
+}
+
 export function calculateSale(items: SaleItemInput[], orderDiscount?: Discount | null): SaleTotals {
   if (items.length === 0) throw new SaleRuleError('A venda não tem itens');
 
@@ -68,7 +87,7 @@ export function calculateSale(items: SaleItemInput[], orderDiscount?: Discount |
   const calculated = items.map((item) => {
     if (!(item.quantity > 0)) throw new SaleRuleError('Quantidade inválida');
     if (item.unitPrice < 0) throw new SaleRuleError('Preço inválido');
-    const grossCents = Math.round(toCents(item.unitPrice) * item.quantity);
+    const grossCents = itemGrossCents(item);
     const itemDiscount = discountCents(grossCents, item.discount);
     maxDiscountPercent = Math.max(maxDiscountPercent, percentOf(itemDiscount, grossCents));
     return { grossCents, discountCents: itemDiscount, totalCents: grossCents - itemDiscount };

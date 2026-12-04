@@ -1,12 +1,59 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { toast } from 'sonner';
-import { ApiError, errorMessage, http, isCanceled, isNetworkError } from '@/lib/api';
-import type { Product } from '@/lib/types';
+import { ApiError, errorMessage, http, isCanceled, isNetworkError, outcomeUnknown } from '@/lib/api';
+import { formatMoney } from '@/lib/format';
+import type { Product, Sale } from '@/lib/types';
 import { useAuth } from '../auth/AuthProvider';
 import type { DiscardResult } from './discard-result';
 import { downloadAll } from './download-all';
-import { catalog, outbox, salesOutbox, withQueueLock, type PendingMovement, type PendingSale } from './offline-store';
+import {
+  catalog,
+  confirmsMovement,
+  outbox,
+  saleConfirmation,
+  salesOutbox,
+  UnconfirmedResponseError,
+  withQueueLock,
+  withSaleLock,
+  type PendingMovement,
+  type PendingSale,
+} from './offline-store';
+
+/** Venda do balcão: gravada pelo servidor (duplicated: o envio anterior já tinha chegado) ou na fila. */
+export type SubmitResult = { outcome: 'recorded'; sale: Sale; duplicated: boolean } | { outcome: 'queued' };
+export type ReconcileResult = { outcome: 'recorded'; sale: Sale; duplicated: boolean } | { outcome: 'gone' } | { outcome: 'busy' };
+
+/** Não foi possível gravar a venda no aparelho antes do envio: ela não é enviada (não haveria como retomá-la). */
+export class LocalSaveError extends Error {
+  constructor() {
+    super('Não foi possível guardar a venda neste aparelho antes de enviar. Confira o armazenamento e tente de novo.');
+    this.name = 'LocalSaveError';
+  }
+}
+
+/**
+ * Venda gravada antes do envio do balcão ainda dentro do tempo de espera: não aparece como "aguardando
+ * envio" (o operador está vendo o envio acontecer). Passado esse tempo, é envio interrompido.
+ */
+const SENDING_GRACE_MS = 30_000;
+const visibleSales = (sales: PendingSale[]) =>
+  sales.filter((sale) => sale.state !== 'sending' || !sale.attemptedAt || Date.now() - Date.parse(sale.attemptedAt) > SENDING_GRACE_MS);
+
+/** Avisa o resultado de uma venda cujo envio foi interrompido (o programa fechou no meio). */
+function announceRecovered(sale: Sale, duplicated: boolean, total: number) {
+  if (duplicated) {
+    toast.info(`A venda nº ${sale.number} já estava registrada no servidor`, {
+      description: `O sistema fechou durante o envio, mas a venda de ${formatMoney(total)} tinha chegado. Nada foi lançado em dobro.`,
+      duration: Infinity,
+    });
+  } else {
+    toast.success(`Venda de ${formatMoney(total)} registrada agora (nº ${sale.number})`, {
+      description: 'O sistema fechou durante o envio e ela não tinha chegado ao servidor. A mesma venda foi enviada de novo.',
+      duration: Infinity,
+    });
+  }
+}
 
 interface OfflineContextValue {
   online: boolean;
@@ -15,7 +62,13 @@ interface OfflineContextValue {
   pendingSales: PendingSale[];
   syncing: boolean;
   enqueue: (movement: PendingMovement) => Promise<void>;
-  enqueueSale: (sale: PendingSale) => Promise<void>;
+  /**
+   * Venda finalizada no balcão: gravada no aparelho ANTES do envio. Confirmada pelo servidor, sai da fila;
+   * sem resposta, fica na fila (o reenvio com o mesmo id não duplica); recusada, sai e o erro sobe.
+   */
+  submitSale: (sale: PendingSale, options: { headers?: Record<string, string>; timeoutMs: number }) => Promise<SubmitResult>;
+  /** Registra uma venda recusada com a autorização do gerente (conciliação, fica na auditoria). */
+  reconcileSale: (id: string) => Promise<ReconcileResult>;
   /** retryFailed: tenta de novo também o que deu erro antes (envio pedido pelo usuário). */
   sync: (options?: { retryFailed?: boolean; confirmLegacyOperator?: boolean }) => Promise<void>;
   /** Descarta da fila depois de conferir no servidor se o registro já foi gravado (ver discard-result.ts). */
@@ -93,7 +146,7 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
   const reload = useCallback(async () => {
     const [movements, sales] = await Promise.all([outbox.list(), salesOutbox.list()]);
     setPending(movements);
-    setPendingSales(sales);
+    setPendingSales(visibleSales(sales));
   }, []);
 
   useEffect(() => {
@@ -133,20 +186,39 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
           const expectedOperatorId = record.operatorId ?? user.id;
           try {
             if (job.kind === 'sale') {
-              await http.post('/sales', {
-                ...job.sale.payload,
-                offline: true,
-                expectedOperatorId: record.operatorId ?? (hasProof ? undefined : user.id),
-              }, {
-                silent: !retryFailed || expectedOperatorId !== user.id,
-                headers: job.sale.authorizationToken ? { 'X-Supervisor-Token': job.sale.authorizationToken } : undefined,
-              });
-              salesSent++;
+              // Uma venda por vez: se o balcão está enviando esta mesma venda agora, a fila pula.
+              const attempt = await withSaleLock(job.id, async () => {
+                // Relida já com a trava: o envio do balcão pode ter terminado (e tirado a venda da fila).
+                const current = await salesOutbox.get(job.id);
+                if (!current) return null;
+                const response = await http.post('/sales', {
+                  ...current.payload,
+                  offline: true,
+                  expectedOperatorId: current.operatorId ?? (hasProof ? undefined : user.id),
+                }, {
+                  silent: !retryFailed || expectedOperatorId !== user.id,
+                  headers: current.authorizationToken ? { 'X-Supervisor-Token': current.authorizationToken } : undefined,
+                });
+                // Só sai da fila com a confirmação desta venda (mesmo id, com número).
+                const confirmed = saleConfirmation(response, job.id);
+                if (!confirmed) throw new UnconfirmedResponseError();
+                await salesOutbox.remove(job.id);
+                return { ...confirmed, interrupted: current.state === 'sending', total: current.total };
+              }, { ifAvailable: true });
+              if (!attempt.acquired) {
+                resources.forEach((id) => blocked.add(id));
+                continue;
+              }
+              if (attempt.value) {
+                salesSent++;
+                if (attempt.value.interrupted) announceRecovered(attempt.value.sale, attempt.value.duplicated, attempt.value.total);
+              }
             } else {
-              await http.post(`/stock/${job.item.kind}`, { ...job.item.payload, expectedOperatorId }, { silent: !retryFailed });
+              const response = await http.post(`/stock/${job.item.kind}`, { ...job.item.payload, expectedOperatorId }, { silent: !retryFailed });
+              if (!confirmsMovement(response, job.id)) throw new UnconfirmedResponseError();
+              await store.remove(job.id);
               sent++;
             }
-            await store.remove(job.id);
             channel.current?.postMessage(null);
           } catch (error) {
             // Falhas de conexão, limite ou sessão afetam toda a fila.
@@ -206,13 +278,86 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
     [reload],
   );
 
-  const enqueueSale = useCallback(
-    async (sale: PendingSale) => {
-      await salesOutbox.add(sale);
+  const submitSale = useCallback(
+    async (sale: PendingSale, { headers, timeoutMs }: { headers?: Record<string, string>; timeoutMs: number }): Promise<SubmitResult> => {
+      // A trava vem antes da gravação: a fila nunca vê esta venda "em envio" sem o balcão segurando a trava
+      // (a não ser que o programa feche no meio, e aí a fila retoma o mesmo envio).
+      const attempt = await withSaleLock(sale.id, async (): Promise<SubmitResult> => {
+        try {
+          await salesOutbox.add({ ...sale, state: 'sending', attemptedAt: new Date().toISOString(), error: undefined });
+        } catch {
+          throw new LocalSaveError();
+        }
+        try {
+          // Online quem vende é quem está logado: o comprovante do operador só vai no envio da fila.
+          const { operatorToken: _proof, ...body } = sale.payload;
+          const confirmed = saleConfirmation(await http.post('/sales', body, { headers, timeoutMs }), sale.id);
+          if (!confirmed) throw new UnconfirmedResponseError();
+          // Se a remoção falhar, a fila reenvia, o servidor responde "já registrada" e ela sai.
+          await salesOutbox.remove(sale.id).catch(() => undefined);
+          return { outcome: 'recorded', ...confirmed };
+        } catch (error) {
+          if (outcomeUnknown(error)) {
+            // Sem resposta (ou resposta sem confirmação): a venda fica na fila e o reenvio não duplica.
+            await salesOutbox.update(sale.id, { state: 'queued' }).catch(() => undefined);
+            return { outcome: 'queued' };
+          }
+          // Recusa definitiva com o cliente no balcão: nada foi gravado, e o cupom continua na tela.
+          await salesOutbox.remove(sale.id).catch(() => undefined);
+          throw error;
+        }
+      });
       channel.current?.postMessage(null);
       await reload().catch(() => undefined);
+      if (!attempt.acquired) throw new LocalSaveError();
+      return attempt.value;
     },
     [reload],
+  );
+
+  /**
+   * Conciliação: a venda da fila foi recusada pelo servidor (comprovante do operador vencido, cliente
+   * apagado, kit alterado...), mas aconteceu e foi paga. Reenvia com a autorização do gerente (quem não
+   * tem a permissão vê o pedido de PIN); os ajustes ficam na auditoria. Sai da fila só com a confirmação.
+   */
+  const reconcileSale = useCallback(
+    async (id: string): Promise<ReconcileResult> => {
+      if (syncingRef.current) return { outcome: 'busy' };
+      let result: ReconcileResult = { outcome: 'busy' };
+      try {
+        const acquired = await withQueueLock(async () => {
+          const attempt = await withSaleLock(id, async (): Promise<ReconcileResult> => {
+            const current = await salesOutbox.get(id);
+            if (!current) return { outcome: 'gone' };
+            try {
+              const response = await http.post('/sales', {
+                ...current.payload,
+                offline: true,
+                reconcile: true,
+                reconcileReason: current.error?.slice(0, 300),
+                expectedOperatorId: current.operatorId,
+              }, { headers: current.authorizationToken ? { 'X-Supervisor-Token': current.authorizationToken } : undefined });
+              const confirmed = saleConfirmation(response, id);
+              if (!confirmed) throw new UnconfirmedResponseError();
+              await salesOutbox.remove(id);
+              return { outcome: 'recorded', ...confirmed };
+            } catch (error) {
+              // Recusada de novo: o motivo novo fica na fila (a venda continua lá).
+              if (!outcomeUnknown(error) && !isCanceled(error)) await salesOutbox.markError(id, errorMessage(error));
+              throw error;
+            }
+          }, { ifAvailable: true });
+          if (attempt.acquired) result = attempt.value;
+        });
+        return acquired ? result : { outcome: 'busy' };
+      } finally {
+        channel.current?.postMessage(null);
+        await reload().catch(() => undefined);
+        // `result` é preenchido dentro das travas (o TypeScript não acompanha a atribuição no callback).
+        if ((result as ReconcileResult).outcome === 'recorded') void queryClient.invalidateQueries();
+      }
+    },
+    [reload, queryClient],
   );
 
   /**
@@ -222,11 +367,11 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
    * conexão não há como fazer isso, e o descarte espera a internet voltar.
    */
   const discardFrom = useCallback(
-    async (store: typeof salesOutbox | typeof outbox, id: string, discardPath: string): Promise<DiscardResult> => {
+    async (store: typeof salesOutbox | typeof outbox, id: string, discardPath: string, kind: 'sale' | 'movement'): Promise<DiscardResult> => {
       if (syncingRef.current) return { outcome: 'busy' };
       let result: DiscardResult = { outcome: 'busy' };
-      const acquired = await withQueueLock(async () => {
-        let status: { recorded: boolean; number?: number | null };
+      const discardNow = async () => {
+        let status: unknown;
         try {
           status = await http.post(discardPath);
         } catch (error) {
@@ -236,24 +381,39 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
           }
           throw error;
         }
+        // Só tira da fila com a resposta do servidor dizendo se o registro existia.
+        const { recorded, number } = (typeof status === 'object' && status !== null ? status : {}) as { recorded?: unknown; number?: unknown };
+        if (typeof recorded !== 'boolean') {
+          result = { outcome: 'unconfirmed' };
+          return;
+        }
         await store.remove(id);
         channel.current?.postMessage(null);
         await reload();
-        result = status.recorded ? { outcome: 'recorded', number: status.number ?? null } : { outcome: 'discarded' };
+        result = recorded ? { outcome: 'recorded', number: typeof number === 'number' ? number : null } : { outcome: 'discarded' };
+      };
+      const acquired = await withQueueLock(async () => {
+        // Venda: nunca descarta enquanto o balcão (ou outra aba) envia esta mesma venda.
+        if (kind === 'sale') {
+          const attempt = await withSaleLock(id, discardNow, { ifAvailable: true });
+          if (!attempt.acquired) result = { outcome: 'busy' };
+        } else {
+          await discardNow();
+        }
       });
       return acquired ? result : { outcome: 'busy' };
     },
     [reload],
   );
 
-  const discardSale = useCallback((id: string) => discardFrom(salesOutbox, id, `/sales/${id}/discard`), [discardFrom]);
-  const discard = useCallback((id: string) => discardFrom(outbox, id, `/stock/movements/${id}/discard`), [discardFrom]);
+  const discardSale = useCallback((id: string) => discardFrom(salesOutbox, id, `/sales/${id}/discard`, 'sale'), [discardFrom]);
+  const discard = useCallback((id: string) => discardFrom(outbox, id, `/stock/movements/${id}/discard`, 'movement'), [discardFrom]);
 
   const refreshCatalog = useCallback(() => refreshCatalogFromApi(), []);
 
   const value = useMemo(
-    () => ({ online, pending, pendingSales, syncing, enqueue, enqueueSale, sync, discard, discardSale, refreshCatalog }),
-    [online, pending, pendingSales, syncing, enqueue, enqueueSale, sync, discard, discardSale, refreshCatalog],
+    () => ({ online, pending, pendingSales, syncing, enqueue, submitSale, reconcileSale, sync, discard, discardSale, refreshCatalog }),
+    [online, pending, pendingSales, syncing, enqueue, submitSale, reconcileSale, sync, discard, discardSale, refreshCatalog],
   );
   return <OfflineContext.Provider value={value}>{children}</OfflineContext.Provider>;
 }

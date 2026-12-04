@@ -38,6 +38,14 @@ const TIMEOUT_MESSAGE = 'O servidor demorou para responder';
 export const isNetworkError = (error: unknown): error is NetworkError => error instanceof NetworkError;
 export const isCanceled = (error: unknown) => error instanceof ApiError && error.code === 'CANCELED';
 
+/**
+ * Envio cujo resultado não se sabe: a conexão caiu, o tempo esgotou ou o servidor falhou (5xx) depois
+ * de talvez ter gravado. Quem enviou guarda o registro e reenvia o MESMO (mesmo id): o servidor devolve
+ * o que já gravou. As demais recusas (4xx) são definitivas: nada foi gravado.
+ */
+export const outcomeUnknown = (error: unknown) =>
+  isNetworkError(error) || (error instanceof ApiError && (error.status === 408 || error.status >= 500));
+
 type PinRequester = (reason?: string) => Promise<string | null>;
 let requestPin: PinRequester | null = null;
 let onSessionExpired: (() => void) | null = null;

@@ -1,7 +1,7 @@
 import type { INestApplication } from '@nestjs/common';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ADMIN_PASSWORD, ADMIN_PIN, ApiClient, adminClient, newId, resetDatabase, seedProduct, startApp, TestContext } from './helpers';
@@ -12,6 +12,8 @@ import { ADMIN_PASSWORD, ADMIN_PIN, ApiClient, adminClient, newId, resetDatabase
  */
 interface BackupService {
   backup(dir: string, recoveryKey: string): Promise<string>;
+  verifiedBackup(dir: string, recoveryKey: string, fileName: string): Promise<{ file: string; tables: number; rows: number }>;
+  pendingMigrations(migrationsDir: string): Promise<string[]>;
   restore(file: string, recoveryKey: string): Promise<string>;
 }
 
@@ -236,5 +238,34 @@ describe('backup e restauração', () => {
       after: after[table].filter((row) => !before[table].includes(row)).slice(0, 2),
     }));
     expect(differing, JSON.stringify(detail)).toEqual([]);
+  });
+
+  it('antes de atualizar o banco: backup conferido com o banco, e só quando há atualização a aplicar', async () => {
+    const key = generateRecoveryKey();
+    const target = join(dir, 'antes-de-atualizar');
+    const result = await service.verifiedBackup(target, key, 'vl-estoque-antes-da-teste.vlbak');
+    expect(result.file).toBe(join(target, 'vl-estoque-antes-da-teste.vlbak'));
+    expect(result.tables).toBeGreaterThan(10);
+    expect(result.rows).toBeGreaterThan(0);
+    // O arquivo abre com a chave da loja e traz todas as tabelas; com outra chave, não abre.
+    const payload = backupModule.readBackup(result.file, key);
+    expect(Object.keys(payload.tables)).toHaveLength(result.tables);
+    expect(() => backupModule.readBackup(result.file, generateRecoveryKey())).toThrow();
+    // Ficam os últimos 5 (um por atualização).
+    for (let i = 0; i < 6; i++) await service.verifiedBackup(target, key, `vl-estoque-antes-da-teste-${i}.vlbak`);
+    expect(readdirSync(target).filter((name) => name.endsWith('.vlbak'))).toHaveLength(5);
+
+    // Banco de teste com todas as migrations: nada a atualizar (e o app não faz backup de atualização).
+    const migrationsDir = resolve(process.cwd(), 'prisma/migrations');
+    expect(await service.pendingMigrations(migrationsDir)).toEqual([]);
+    // Versão nova com uma migration a mais: ela aparece como pendente.
+    const newer = mkdtempSync(join(tmpdir(), 'sualojaaqui-test-migrations-'));
+    try {
+      cpSync(migrationsDir, newer, { recursive: true });
+      mkdirSync(join(newer, '20991231000000_versao_futura'));
+      expect(await service.pendingMigrations(newer)).toEqual(['20991231000000_versao_futura']);
+    } finally {
+      rmSync(newer, { recursive: true, force: true });
+    }
   });
 });

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { quantityForPrice } from '../../../../../web/src/lib/scale';
 import { calculateSale, discountCents, SaleRuleError, settlePayments } from './sale-calculator';
 
 describe('discountCents', () => {
@@ -60,6 +61,40 @@ describe('calculateSale', () => {
   it('rejeita venda vazia e quantidade inválida', () => {
     expect(() => calculateSale([])).toThrow(SaleRuleError);
     expect(() => calculateSale([{ quantity: 0, unitPrice: 1 }])).toThrow(SaleRuleError);
+  });
+
+  describe('etiqueta da balança no modo preço', () => {
+    // R$ 83,00/kg: cada grama vale 8,3 centavos e nenhum peso dá R$ 10,01 (0,120 kg = R$ 9,96; 0,121 kg = R$ 10,04).
+    it('cobra o valor impresso, mesmo quando nenhum peso dá exatamente esse valor', () => {
+      const quantity = quantityForPrice(1001, 83);
+      expect(quantity).toBe(0.121);
+      const totals = calculateSale([{ quantity, unitPrice: 83, labelPrice: 10.01 }]);
+      expect(totals.items[0]).toEqual({ grossCents: 1001, discountCents: 0, totalCents: 1001 });
+      expect(totals.totalCents).toBe(1001);
+    });
+
+    it('o desconto do item incide sobre o valor da etiqueta', () => {
+      const totals = calculateSale([{ quantity: 0.121, unitPrice: 83, labelPrice: 10.01, discount: { type: 'PERCENT', value: 10 } }]);
+      expect(totals.items[0]).toEqual({ grossCents: 1001, discountCents: 100, totalCents: 901 });
+    });
+
+    it('recusa etiqueta que não confere com o peso e o preço do produto', () => {
+      expect(() => calculateSale([{ quantity: 0.121, unitPrice: 83, labelPrice: 1 }])).toThrow(SaleRuleError);
+      expect(() => calculateSale([{ quantity: 1, unitPrice: 83, labelPrice: 10.01 }])).toThrow(SaleRuleError);
+      expect(() => calculateSale([{ quantity: 0.121, unitPrice: 83, labelPrice: 0 }])).toThrow(SaleRuleError);
+    });
+
+    it('qualquer etiqueta lida no caixa confere (todos os valores de R$ 0,01 a R$ 300,00 em preços de R$ 0,50 a R$ 300,00/kg)', () => {
+      for (const unitCents of [50, 999, 1000, 2990, 3990, 8300, 12_990, 30_000]) {
+        for (let labelCents = 1; labelCents <= 30_000; labelCents += 7) {
+          // Etiqueta de menos de 1 grama não sai de balança nenhuma.
+          if (Math.round((labelCents / unitCents) * 1000) < 1) continue;
+          const quantity = quantityForPrice(labelCents, unitCents / 100);
+          const totals = calculateSale([{ quantity, unitPrice: unitCents / 100, labelPrice: labelCents / 100 }]);
+          expect(totals.totalCents).toBe(labelCents);
+        }
+      }
+    });
   });
 });
 

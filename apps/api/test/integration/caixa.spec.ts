@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { saleReceipt } from '../../src/modules/printing/receipts';
+import type { StoreBranding } from '../../src/modules/settings/settings.types';
 import { ApiClient, adminClient, createUser, newId, seedProduct, startApp, TestContext } from './helpers';
 
 /**
@@ -20,7 +22,7 @@ const MANAGER_PIN = '246810';
 
 const stockOf = async (id: string) => Number((await ctx.prisma.product.findUniqueOrThrow({ where: { id } })).currentStock);
 
-const sale = (items: { productId: string; quantity: number; unitPrice: number }[], payments: object[], extra: object = {}) => ({
+const sale = (items: { productId: string; quantity: number; unitPrice: number; labelPrice?: number }[], payments: object[], extra: object = {}) => ({
   id: newId(),
   sessionId,
   items,
@@ -164,6 +166,84 @@ describe('turno de caixa', () => {
     expect(withoutReason.status).toBe(400);
     const done = await manager.post(`/cash/${sessionId}/movements`, { type: 'WITHDRAWAL', amount: 30, reason: 'Depósito no banco' });
     expect(done.status).toBe(201);
+  });
+
+  it('reenviar a mesma sangria (resposta perdida) devolve o lançamento gravado, e a gaveta muda uma vez', async () => {
+    const expectedCash = async () => (await cashier.get('/cash/current?terminal=CX-01')).body.summary.expectedCash as number;
+    const before = await expectedCash();
+    const id = newId();
+    const body = { id, type: 'WITHDRAWAL', amount: 5, reason: 'Troco para o banco' };
+
+    // Dois envios ao mesmo tempo (o primeiro ficou sem resposta e o caixa reenviou).
+    const [first, second] = await Promise.all([
+      manager.post(`/cash/${sessionId}/movements`, body),
+      manager.post(`/cash/${sessionId}/movements`, body),
+    ]);
+    expect([first.status, second.status]).toEqual([201, 201]);
+    expect([first.body.id, second.body.id]).toEqual([id, id]);
+    expect([first.body.duplicated, second.body.duplicated].sort()).toEqual([false, true]);
+
+    // Reenvio depois, inclusive por quem não tem a permissão: devolve o gravado sem pedir supervisor.
+    const retry = await cashier.post(`/cash/${sessionId}/movements`, body);
+    expect(retry.status).toBe(201);
+    expect(retry.body).toMatchObject({ id, amount: 5, duplicated: true, terminal: 'CX-01' });
+    // O mesmo id com outros dados não é o mesmo lançamento.
+    const changed = await manager.post(`/cash/${sessionId}/movements`, { ...body, amount: 6 });
+    expect(changed.status).toBe(409);
+
+    expect(await ctx.prisma.cashMovement.count({ where: { id } })).toBe(1);
+    expect(await expectedCash()).toBe(before - 5);
+
+    // Desistir de um lançamento que já entrou não descarta nada: a resposta diz que ele foi gravado.
+    const giveUp = await manager.post(`/cash/movements/${id}/discard`);
+    expect(giveUp.status).toBe(200);
+    expect(giveUp.body).toMatchObject({ recorded: true, movement: { id, amount: 5 } });
+    expect(await ctx.prisma.cashMovement.count({ where: { id } })).toBe(1);
+
+    // Desfaz com o lançamento contrário (o fechamento abaixo confere a gaveta).
+    const undo = await manager.post(`/cash/${sessionId}/movements`, { id: newId(), type: 'SUPPLY', amount: 5, reason: 'Desfaz a sangria de teste' });
+    expect(undo.status).toBe(201);
+    expect(await expectedCash()).toBe(before);
+  });
+
+  it('etiqueta da balança no modo preço: o caixa, o comprovante e a devolução valem o que está impresso', async () => {
+    // R$ 83,00/kg e etiqueta de R$ 10,01: nenhum peso em gramas dá esse valor (0,120 kg = R$ 9,96; 0,121 kg = R$ 10,04).
+    const meat = await seedProduct(ctx.prisma, { name: 'Picanha', sku: 'PIC1', salePrice: 83, stock: 10, unit: 'KG' });
+    const created = await cashier.post('/sales', sale([{ productId: meat.id, quantity: 0.121, unitPrice: 83, labelPrice: 10.01 }], [{ methodId: pix.id, amount: 10.01 }]));
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    expect(created.body.sale).toMatchObject({ grossTotal: 10.01, total: 10.01, items: [{ quantity: 0.121, unitPrice: 83, discount: 0, total: 10.01 }] });
+
+    const store = { name: 'Loja de teste', document: null, address: null, phone: null, receiptHeader: null, receiptFooter: null } as unknown as StoreBranding;
+    const printed = saleReceipt(created.body.sale, store, 48).toString('latin1');
+    expect(printed).toMatch(/0,121 KG x R\$ 83,00 +R\$ 10,01/);
+    expect(printed).not.toContain('10,04');
+
+    const returned = await manager.post('/returns', {
+      id: newId(),
+      saleId: created.body.sale.id,
+      sessionId,
+      items: [{ saleItemId: created.body.sale.items[0].id, quantity: 0.121, restock: true }],
+      refundMethod: 'STORE_CREDIT',
+      reason: 'Devolução da etiqueta',
+    });
+    expect(returned.status, JSON.stringify(returned.body)).toBe(201);
+    expect(returned.body.total).toBe(10.01);
+
+    // Etiqueta que não confere com o peso (adulterada ou de outro produto) é recusada.
+    const forged = await cashier.post('/sales', sale([{ productId: meat.id, quantity: 1, unitPrice: 83, labelPrice: 10.01 }], [{ methodId: pix.id, amount: 10.01 }]));
+    expect(forged.status).toBe(400);
+  });
+
+  it('desistir de um lançamento sem resposta faz o envio atrasado ser recusado', async () => {
+    const id = newId();
+    const giveUp = await manager.post(`/cash/movements/${id}/discard`);
+    expect(giveUp.status).toBe(200);
+    expect(giveUp.body).toEqual({ recorded: false, movement: null });
+
+    const late = await manager.post(`/cash/${sessionId}/movements`, { id, type: 'WITHDRAWAL', amount: 7, reason: 'Envio que chegou atrasado' });
+    expect(late.status).toBe(409);
+    expect(late.body.code).toBe('DISCARDED');
+    expect(await ctx.prisma.cashMovement.count({ where: { id } })).toBe(0);
   });
 
   it('fecha com o dinheiro esperado (troco inicial − sangria; venda cancelada e PIX não entram)', async () => {

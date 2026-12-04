@@ -22,6 +22,7 @@ const PERMISSION_LABELS: Record<string, string> = {
   'cash:movement': 'Sangria / suprimento',
   'pos:return': 'Troca / devolução',
   'pos:credit': 'Fiado fora da regra (limite ou atraso)',
+  'sale:reconcile': 'Registrar venda recusada pelo servidor',
 };
 
 const SupervisorContext = createContext<((request: AuthorizationRequest) => Promise<Authorization | null>) | null>(null);

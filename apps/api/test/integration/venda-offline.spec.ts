@@ -316,3 +316,70 @@ describe('venda offline enviada depois', () => {
     expect(backdated.status).toBe(400);
   });
 });
+
+describe('venda recusada na fila: conciliação do gerente (sem descartar)', () => {
+  const reconcileAs = (client: ApiClient, payload: object, token?: string) =>
+    client.request('POST', '/sales', { ...payload, reconcile: true, reconcileReason: 'Recusada no envio da fila' }, token ? { headers: { 'x-supervisor-token': token } } : {});
+
+  it('comprovante do operador que não vale: recusada no envio; o gerente atesta e ela entra no nome de quem vendeu', async () => {
+    const sessionId = await openSession(ana.client);
+    await ctx.prisma.cashSession.update({ where: { id: sessionId }, data: { openedAt: new Date(Date.now() - 5 * 86_400_000) } });
+    // Venda feita três dias antes de o comprovante existir: o comprovante não vale para ela.
+    const payload = salePayload(sessionId, 20, {
+      offline: true,
+      operatorToken: await operatorToken(ana.client),
+      occurredAt: new Date(Date.now() - 72 * 3_600_000).toISOString(),
+      expectedOperatorId: ana.id,
+    });
+    const refused = await bruno.client.post('/sales', payload);
+    expect(refused.status).toBe(400);
+    expect(await ctx.prisma.sale.count({ where: { id: payload.id } })).toBe(0);
+
+    // Quem envia não tem a permissão: precisa da autorização de um gerente, presa a esta venda.
+    const blocked = await reconcileAs(bruno.client, payload);
+    expect(blocked.status).toBe(403);
+    expect(blocked.body).toMatchObject({ code: 'AUTHORIZATION_REQUIRED', permission: 'sale:reconcile', scope: payload.id });
+    const authorization = await bruno.client.post('/pos/authorize', { username: 'gerente', pin: MANAGER_PIN, permission: 'sale:reconcile', scope: payload.id });
+    expect(authorization.status, JSON.stringify(authorization.body)).toBe(200);
+
+    const reconciled = await reconcileAs(bruno.client, payload, authorization.body.token);
+    expect(reconciled.status, JSON.stringify(reconciled.body)).toBe(201);
+    expect(reconciled.body).toMatchObject({ duplicated: false, sale: { id: payload.id, total: 20 } });
+    expect((await ctx.prisma.sale.findUniqueOrThrow({ where: { id: payload.id } })).operatorId).toBe(ana.id);
+
+    const managerUser = await ctx.prisma.user.findUniqueOrThrow({ where: { username: 'gerente' } });
+    const log = await ctx.prisma.auditLog.findFirstOrThrow({ where: { action: 'sale.reconcile', entityId: payload.id } });
+    expect(log.userId).toBe(managerUser.id);
+    expect(log.details).toMatchObject({ reason: 'Recusada no envio da fila', adjustments: [expect.stringContaining('venda no nome de ana')] });
+
+    // O mesmo envio de novo (a resposta se perdeu): devolve a venda gravada, sem duplicar.
+    const again = await reconcileAs(manager, payload);
+    expect(again.status).toBe(201);
+    expect(again.body).toMatchObject({ duplicated: true, sale: { id: payload.id } });
+    expect(await ctx.prisma.sale.count({ where: { id: payload.id } })).toBe(1);
+  });
+
+  it('cliente apagado depois da venda: o gerente concilia e ela entra sem o cliente e sem o documento', async () => {
+    const sessionId = await openSession(ana.client);
+    const customer = await ctx.prisma.customer.create({ data: { name: 'Cliente que pediu exclusão' } });
+    const payload = salePayload(sessionId, 10, { offline: true, operatorToken: await operatorToken(ana.client), customerId: customer.id });
+    await ctx.prisma.customer.update({ where: { id: customer.id }, data: { name: 'Cliente anonimizado', anonymizedAt: new Date() } });
+
+    expect((await ana.client.post('/sales', payload)).status).toBe(404);
+    const reconciled = await reconcileAs(manager, payload);
+    expect(reconciled.status, JSON.stringify(reconciled.body)).toBe(201);
+    const sale = await ctx.prisma.sale.findUniqueOrThrow({ where: { id: payload.id } });
+    expect(sale).toMatchObject({ customerId: null, customerName: null, customerDocument: null });
+  });
+
+  it('só venda da fila pode ser conciliada, e a recusa que não tem ajuste continua recusada', async () => {
+    const sessionId = await openSession(ana.client);
+    const online = await reconcileAs(manager, salePayload(sessionId, 10));
+    expect(online.status).toBe(400);
+
+    // Pagamento menor que o total não é algo que o gerente possa atestar.
+    const underpaid = salePayload(sessionId, 10, { offline: true, payments: [{ methodId: cashId, amount: 5 }] });
+    expect((await reconcileAs(manager, underpaid)).status).toBe(400);
+    expect(await ctx.prisma.sale.count({ where: { id: underpaid.id } })).toBe(0);
+  });
+});

@@ -25,7 +25,8 @@ import { StoreCreditsService } from './store-credits.service';
 import { SupervisorAuthorizationService } from './supervisor-authorization.service';
 
 const money = (value: number) => value.toFixed(2).replace('.', ',');
-type OperatorProof = 'sender' | 'token';
+/** reconciled: o comprovante não valeu e o gerente atestou quem vendeu (conciliação). */
+type OperatorProof = 'sender' | 'token' | 'reconciled';
 /**
  * Folga entre o relógio do caixa (hora da venda) e o do servidor (emissão do comprovante do operador).
  * Computador de loja com relógio errado é comum (minutos, às vezes horas de fuso mal configurado):
@@ -34,6 +35,19 @@ type OperatorProof = 'sender' | 'token';
 const OPERATOR_CLOCK_SKEW_SECONDS = 12 * 60 * 60;
 type SaleProduct = Prisma.ProductGetPayload<{ include: { kitComponents: { include: { component: { select: { costPrice: true } } } } } }>;
 const cashClosed = (message = 'Este caixa já foi fechado') => new AppException(HttpStatus.CONFLICT, message, ErrorCode.CASH_CLOSED);
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Quem registrou a venda no caixa (pode ter sido desativado depois: a venda aconteceu enquanto ele estava lá). */
+const toOperator = (user: Prisma.UserGetPayload<object>): AuthUser => ({
+  id: user.id,
+  name: user.name,
+  username: user.username,
+  role: user.role,
+  email: user.email,
+  mustChangePassword: false,
+  hasPin: user.pinHash !== null,
+  termsAccepted: true,
+});
 
 /** Itens de estoque de um item vendido: o próprio produto ou, no kit, os itens dele (composição da venda). */
 export function expandKit(item: { productId: string; quantity: Prisma.Decimal | number; kitComponents: Prisma.JsonValue | null }, quantity?: number) {
@@ -65,6 +79,15 @@ export class SalesService {
     if (existing) return { sale: existing, duplicated: true };
 
     const offline = dto.offline === true;
+    // Conciliação: venda da fila recusada antes (ver CreateSaleDto.reconcile). Quem concilia é o gerente
+    // que envia ou o que autoriza com o PIN no caixa; os ajustes feitos para aceitar a venda vão para a auditoria.
+    const reconcile = dto.reconcile === true;
+    if (reconcile && !offline) throw badRequest('Só uma venda da fila do caixa pode ser conciliada');
+    const reconciledById = reconcile
+      ? ((await this.authorization.resolve(user, Permission.SALE_RECONCILE, token, { scope: dto.id, reason: 'Registrar uma venda recusada pelo servidor' })) ?? user.id)
+      : null;
+    const adjustments: string[] = [];
+
     const session = await this.prisma.cashSession.findUnique({ where: { id: dto.sessionId } });
     if (!session) throw notFound('Caixa');
     // Venda offline que chega depois do fechamento (o caixa foi fechado em outro aparelho): ela aconteceu
@@ -73,7 +96,7 @@ export class SalesService {
     if (session.status !== CashSessionStatus.OPEN && !offline) throw cashClosed();
 
     // Quem vendeu (na venda offline, pode não ser quem está enviando agora). Autorizações e o nome na venda são dele.
-    const { operator, proof } = await this.resolveOperator(dto, user);
+    const { operator, proof } = await this.resolveOperator(dto, user, reconcile ? adjustments : null);
 
     const productIds = [...new Set(dto.items.map((item) => item.productId))];
     const products = await this.prisma.product.findMany({
@@ -82,11 +105,11 @@ export class SalesService {
     });
     const byId = new Map(products.map((p) => [p.id, p]));
     for (const item of dto.items) if (!byId.has(item.productId)) throw notFound('Produto da venda');
-    const { parts, kitChanges } = await this.soldCompositions(dto, byId, offline);
+    const { parts, kitChanges } = await this.soldCompositions(dto, byId, offline, reconcile ? adjustments : null);
 
     const divergences = this.checkPrices(dto, byId, offline);
     const payments = await this.resolvePayments(dto, offline);
-    const customer = await this.resolveCustomer(dto, payments, offline);
+    const customer = await this.resolveCustomer(dto, payments, offline, reconcile ? adjustments : null);
     await this.checkStoreCredits(payments, customer.id, offline);
     const onAccountCents = payments.filter((p) => p.method.kind === PaymentKind.ON_ACCOUNT).reduce((sum, p) => sum + Math.round(p.amount * 100), 0);
 
@@ -106,10 +129,7 @@ export class SalesService {
     const settings = await this.settings.get();
     const discountAuthorizedById =
       totals.maxDiscountPercent > settings.pos.maxDiscountPercent
-        ? await this.authorization.resolve(operator, Permission.POS_DISCOUNT, token, {
-            scope: dto.id,
-            reason: `Desconto acima de ${settings.pos.maxDiscountPercent}%`,
-          })
+        ? await this.discountAuthorization(operator, user, token, dto.id, settings.pos.maxDiscountPercent, reconcile ? adjustments : null)
         : null;
 
     let result;
@@ -273,6 +293,16 @@ export class SalesService {
             details: { number: view.number, occurredAt: dto.occurredAt.toISOString(), sessionId: session.id, sentById: user.id },
           });
         }
+        if (reconcile) {
+          entries.push({
+            userId: reconciledById!,
+            action: 'sale.reconcile',
+            entity: 'sale',
+            entityId: view.id,
+            details: toJson({ number: view.number, total: view.total, sentById: user.id, reason: dto.reconcileReason ?? null, adjustments }),
+            ip,
+          });
+        }
         return { view, link: await this.audit.logInTransaction(tx, ...entries) };
       });
     } catch (error) {
@@ -295,13 +325,16 @@ export class SalesService {
    *    tenha tido essa composição (histórico em kit_composition_versions); a diferença vai para a
    *    auditoria e a venda não fica presa na fila. Composição que o kit nunca teve é recusada: não é o
    *    aparelho que escolhe o que sai do estoque;
-   *  - venda online: é recusada (o kit mudou no meio do atendimento; o operador refaz o item).
+   *  - venda online: é recusada (o kit mudou no meio do atendimento; o operador refaz o item);
+   *  - conciliação (`adjustments` presente): o gerente atesta a venda, e o que seria recusado sai pela
+   *    composição atual do kit, anotado nos ajustes.
    */
-  private async soldCompositions(dto: CreateSaleDto, byId: Map<string, SaleProduct>, offline: boolean) {
+  private async soldCompositions(dto: CreateSaleDto, byId: Map<string, SaleProduct>, offline: boolean, adjustments: string[] | null) {
     const conflict = (name: string, detail: string) =>
       new AppException(HttpStatus.CONFLICT, `A composição de "${name}" mudou${detail}. Confira o kit e passe o item de novo.`, ErrorCode.CONFLICT);
-    const kitChanges: { productId: string; name: string; sold: KitPartRef[]; current: KitPartRef[] }[] = [];
-    const plan = dto.items.map((item) => {
+    const useCurrent = (name: string, why: string) => adjustments!.push(`Kit "${name}": ${why}; a baixa saiu pela composição atual`);
+    const kitChanges: { index: number; productId: string; name: string; sold: KitPartRef[]; current: KitPartRef[] }[] = [];
+    const plan = dto.items.map((item, index) => {
       const product = byId.get(item.productId)!;
       const current = product.isKit
         ? product.kitComponents.map((c) => ({ componentId: c.componentId, quantity: toNumber(c.quantity), costPrice: c.component.costPrice }))
@@ -311,8 +344,12 @@ export class SalesService {
       if (!sold || sameParts(sold, currentRefs)) return { current, sold: null };
       if (!offline) throw conflict(product.name, ' durante a venda');
       // Era produto simples na venda e virou kit: não há como baixar o "kit" (ele não tem estoque próprio).
-      if (!sold.length) throw conflict(product.name, ' depois da venda (era um produto simples)');
-      kitChanges.push({ productId: product.id, name: product.name, sold, current: currentRefs });
+      if (!sold.length) {
+        if (!adjustments) throw conflict(product.name, ' depois da venda (era um produto simples)');
+        useCurrent(product.name, 'era produto simples na venda');
+        return { current, sold: null };
+      }
+      kitChanges.push({ index, productId: product.id, name: product.name, sold, current: currentRefs });
       return { current, sold };
     });
 
@@ -330,14 +367,16 @@ export class SalesService {
         select: { kitId: true, components: true },
       });
       for (const change of kitChanges) {
-        const known = versions.some((v) => v.kitId === change.productId && sameParts(change.sold, v.components as unknown as KitPartRef[]));
-        if (!known) {
+        if (versions.some((v) => v.kitId === change.productId && sameParts(change.sold, v.components as unknown as KitPartRef[]))) continue;
+        if (!adjustments) {
           throw new AppException(
             HttpStatus.CONFLICT,
             `A composição de "${change.name}" enviada pelo caixa não é nenhuma que o kit teve: a venda não pode dar baixa nesses itens.`,
             ErrorCode.CONFLICT,
           );
         }
+        useCurrent(change.name, 'a composição enviada pelo caixa não é nenhuma que o kit teve');
+        plan[change.index] = { current: plan[change.index].current, sold: null };
       }
     }
 
@@ -347,13 +386,20 @@ export class SalesService {
       : new Map<string, { id: string; costPrice: Prisma.Decimal; isKit: boolean }>();
     const parts = plan.map(({ current, sold }, index) => {
       if (!sold) return current;
-      return sold.map((c) => {
+      const name = byId.get(dto.items[index].productId)!.name;
+      const resolved = sold.map((c) => {
         const component = soldProducts.get(c.productId);
-        if (!component || component.isKit) throw conflict(byId.get(dto.items[index].productId)!.name, ' e um item vendido não existe mais como produto simples');
-        return { componentId: c.productId, quantity: c.quantity, costPrice: component.costPrice };
+        return component && !component.isKit ? { componentId: c.productId, quantity: c.quantity, costPrice: component.costPrice } : null;
       });
+      if (resolved.every((c) => c !== null)) return resolved as NonNullable<(typeof resolved)[number]>[];
+      if (!adjustments) throw conflict(name, ' e um item vendido não existe mais como produto simples');
+      useCurrent(name, 'um item da composição vendida não existe mais como produto simples');
+      plan[index] = { current, sold: null };
+      return current;
     });
-    return { parts, kitChanges };
+    // Para a auditoria: os kits que baixaram a composição vendida (diferente da atual).
+    const accepted = kitChanges.filter((change) => plan[change.index].sold).map(({ index: _index, ...change }) => change);
+    return { parts, kitChanges: accepted };
   }
 
   /**
@@ -542,16 +588,25 @@ export class SalesService {
     dto: CreateSaleDto,
     payments: { method: { name: string; requiresCustomer: boolean } }[],
     offline: boolean,
+    adjustments: string[] | null,
   ) {
     if (dto.customerDocument && !isValidDocument(dto.customerDocument)) {
       throw badRequest('CPF/CNPJ do consumidor inválido: confira os números');
     }
     let customer: { id: string; name: string; document: string | null } | null = null;
+    let document = dto.customerDocument ?? null;
     if (dto.customerId) {
       const found = await this.prisma.customer.findUnique({ where: { id: dto.customerId } });
-      if (!found || found.anonymizedAt) throw notFound('Cliente');
-      if (!found.active && !offline) throw badRequest(`O cliente "${found.name}" está inativo`);
-      customer = found;
+      if (!found || found.anonymizedAt) {
+        // Conciliação: o cliente foi apagado (ou teve os dados apagados pela LGPD) depois da venda. Ela
+        // entra sem cliente e sem o documento, se nenhuma forma de pagamento exigir um cliente.
+        if (!adjustments || payments.some((p) => p.method.requiresCustomer)) throw notFound('Cliente');
+        adjustments.push('O cliente da venda não existe mais (ou teve os dados apagados): a venda entrou sem cliente');
+        document = null;
+      } else {
+        if (!found.active && !offline) throw badRequest(`O cliente "${found.name}" está inativo`);
+        customer = found;
+      }
     }
     const needsCustomer = payments.find((p) => p.method.requiresCustomer);
     if (needsCustomer && !customer) {
@@ -560,8 +615,32 @@ export class SalesService {
     return {
       id: customer?.id ?? null,
       name: customer?.name ?? null,
-      document: dto.customerDocument ?? customer?.document ?? null,
+      document: document ?? customer?.document ?? null,
     };
+  }
+
+  /**
+   * Desconto acima do limite do operador: liberado pelo perfil dele ou por um supervisor (token preso à
+   * venda). Na conciliação, se a liberação feita no caixa não vale mais, responde pelo desconto quem
+   * concilia (ou o gerente que autoriza com o PIN no caixa).
+   */
+  private async discountAuthorization(
+    operator: AuthUser,
+    sender: AuthUser,
+    token: string | undefined,
+    saleId: string,
+    limitPercent: number,
+    adjustments: string[] | null,
+  ) {
+    const reason = `Desconto acima de ${limitPercent}%`;
+    try {
+      return await this.authorization.resolve(operator, Permission.POS_DISCOUNT, token, { scope: saleId, reason });
+    } catch (error) {
+      if (!adjustments || operator.id === sender.id) throw error;
+      const authorizedById = (await this.authorization.resolve(sender, Permission.POS_DISCOUNT, token, { scope: saleId, reason })) ?? sender.id;
+      adjustments.push('Desconto acima do limite sem liberação válida do caixa: liberado na conciliação');
+      return authorizedById;
+    }
   }
 
   /**
@@ -595,7 +674,28 @@ export class SalesService {
    * provado pelo comprovante assinado pelo servidor (ver common/auth/offline-operator.ts): o envio pode
    * acontecer depois, com outra pessoa logada, e as autorizações de supervisor estão presas a quem vendeu.
    */
-  private async resolveOperator(dto: CreateSaleDto, sender: AuthUser): Promise<{ operator: AuthUser; proof: OperatorProof }> {
+  private async resolveOperator(dto: CreateSaleDto, sender: AuthUser, adjustments: string[] | null): Promise<{ operator: AuthUser; proof: OperatorProof }> {
+    try {
+      return await this.verifiedOperator(dto, sender);
+    } catch (error) {
+      if (!adjustments || !(error instanceof AppException)) throw error;
+      return this.attestedOperator(dto, sender, adjustments, error.message);
+    }
+  }
+
+  /**
+   * Conciliação: o comprovante de quem vendeu não vale (vencido, de outro aparelho) ou quem vendeu não
+   * pode mais entrar para enviar. O gerente atesta: a venda fica no nome de quem a registrou no caixa,
+   * se a conta ainda existir; senão, no de quem envia.
+   */
+  private async attestedOperator(dto: CreateSaleDto, sender: AuthUser, adjustments: string[], why: string) {
+    const claimed = dto.expectedOperatorId ?? (dto.operatorToken ? this.jwt.decode<{ sub?: unknown } | null>(dto.operatorToken)?.sub : undefined);
+    const user = typeof claimed === 'string' && UUID.test(claimed) ? await this.prisma.user.findUnique({ where: { id: claimed } }) : null;
+    adjustments.push(`Sem comprovante válido de quem vendeu (${why}): venda no nome de ${user?.name ?? sender.name}, atestada na conciliação`);
+    return { operator: user && user.id !== sender.id ? toOperator(user) : sender, proof: 'reconciled' as const };
+  }
+
+  private async verifiedOperator(dto: CreateSaleDto, sender: AuthUser): Promise<{ operator: AuthUser; proof: OperatorProof }> {
     if (dto.offline !== true || !dto.operatorToken) {
       if (dto.expectedOperatorId && dto.expectedOperatorId !== sender.id) {
         throw badRequest('Entre com o operador que registrou a venda para enviá-la');
@@ -623,19 +723,7 @@ export class SalesService {
     const user = await this.prisma.user.findUnique({ where: { id: payload.sub } });
     if (!user || (payload.canSell !== true && !hasPermission(user.role, Permission.POS_SELL))) throw badRequest('Comprovante do operador inválido');
     // Pode ter sido desativado depois: a venda aconteceu enquanto ele estava no caixa.
-    return {
-      operator: {
-        id: user.id,
-        name: user.name,
-        username: user.username,
-        role: user.role,
-        email: user.email,
-        mustChangePassword: false,
-        hasPin: user.pinHash !== null,
-        termsAccepted: true,
-      },
-      proof: 'token',
-    };
+    return { operator: toOperator(user), proof: 'token' };
   }
 
   /** Registros da venda na auditoria (gravados na transação da própria venda). */

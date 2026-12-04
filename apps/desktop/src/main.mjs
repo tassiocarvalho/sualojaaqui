@@ -1,8 +1,10 @@
 /**
  * V&L Estoque — aplicativo desktop (Electron).
  *
- * Ao abrir: liga o PostgreSQL embutido → aplica as migrations → sobe a API (que também
- * entrega as telas) → mostra o sistema numa janela própria, sem barra de endereço.
+ * Ao abrir: liga o PostgreSQL embutido → se a versão traz atualização do banco, faz um backup conferido
+ * (sem ele, o banco não é alterado) → aplica as migrations → sobe a API (que também entrega as telas)
+ * → mostra o sistema numa janela própria, sem barra de endereço. Com --smoke-test, faz o mesmo sem
+ * janela e grava um relatório (homologação do instalador, ver smoke.mjs).
  * Faz backup no Google Drive ao abrir, a cada 4 horas e ao fechar; numa instalação nova,
  * oferece restaurar o backup mais recente. Ao fechar a janela, desliga tudo de forma limpa.
  */
@@ -28,6 +30,7 @@ import {
 } from './backup-crypto.mjs';
 import { createDatabase } from './database.mjs';
 import { dpapiAvailable, protect, unprotect } from './dpapi.mjs';
+import { smokeData, smokeOptions, writeSmokeReport } from './smoke.mjs';
 import { buildSupportPackage, rotateLog } from './support.mjs';
 import { caDer, caFingerprint, createLocalCa, createServerCert, safeHostName, serverCertCovers } from './tls-cert.mjs';
 
@@ -38,6 +41,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = existsSync(join(here, '..', 'api')) ? join(here, '..') : join(here, '..', '..');
 const API_ENTRY = join(root, 'api', 'dist', 'main.js');
 const PRISMA_SCHEMA = join(root, 'api', 'prisma', 'schema.prisma');
+const MIGRATIONS_DIR = join(root, 'api', 'prisma', 'migrations');
 const PRISMA_CLI = join(dirname(require.resolve('prisma/package.json')), 'build', 'index.js');
 
 // Portas próprias do app desktop (não conflitam com o ambiente de desenvolvimento).
@@ -51,6 +55,9 @@ const dataRoot = join(process.env.LOCALAPPDATA ?? app.getPath('userData'), 'VLEs
 const configPath = join(dataRoot, 'config.json');
 const logsDir = join(dataRoot, 'logs');
 const localBackupDir = join(dataRoot, 'backups');
+/** Backups conferidos feitos antes de cada atualização do banco (fora da rotação diária). */
+const preUpdateBackupDir = join(localBackupDir, 'antes-de-atualizar');
+const smoke = smokeOptions(process.argv);
 const tlsDir = join(dataRoot, 'tls');
 const auditAnchorPath = join(dataRoot, 'audit-anchor.json');
 const BACKUP_INTERVAL_MS = 4 * 60 * 60 * 1000;
@@ -253,6 +260,8 @@ function setStatus(text) {
     .catch(() => {});
 }
 
+const dbConnection = (config) => ({ host: '127.0.0.1', port: DB_PORT, user: 'vl_estoque', password: config.dbPassword, database: 'vl_estoque' });
+
 async function startServices(config) {
   const databaseUrl = `postgresql://vl_estoque:${encodeURIComponent(config.dbPassword)}@127.0.0.1:${DB_PORT}/vl_estoque?schema=public`;
 
@@ -274,18 +283,46 @@ async function startServices(config) {
   });
   await database.start();
 
-  setStatus('Atualizando o banco de dados...');
-  await runToEnd(PRISMA_CLI, ['migrate', 'deploy', '--schema', PRISMA_SCHEMA], {
-    DATABASE_URL: databaseUrl,
-    PRISMA_HIDE_UPDATE_MESSAGE: '1',
-    CHECKPOINT_DISABLE: '1',
-  });
+  backups = createBackupService({ connection: dbConnection(config), log: writeLog });
 
-  backups = createBackupService({
-    connection: { host: '127.0.0.1', port: DB_PORT, user: 'vl_estoque', password: config.dbPassword, database: 'vl_estoque' },
-    log: writeLog,
-  });
-  if (config.restorePending) {
+  // Versão nova sobre uma loja em uso: antes de mudar o banco, um backup conferido (gravado, aberto de
+  // volta com a chave e comparado com o banco). Sem ele, o banco não é alterado e o sistema não abre:
+  // a loja continua com os dados intactos e pode reinstalar a versão anterior.
+  let preUpdateBackup = null;
+  const pending = isNewDatabase ? [] : await backups.pendingMigrations(MIGRATIONS_DIR);
+  if (pending.length) {
+    setStatus('Guardando uma cópia conferida dos dados antes de atualizar...');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    try {
+      preUpdateBackup = await backups.verifiedBackup(preUpdateBackupDir, config.recoveryKey, `vl-estoque-antes-da-${app.getVersion()}-${stamp}.vlbak`);
+    } catch (error) {
+      throw new Error(
+        'Não foi possível fazer e conferir o backup de antes da atualização, e por isso o banco de dados não foi alterado. ' +
+          'Confira se há espaço livre no disco e abra o sistema de novo.',
+        { cause: error },
+      );
+    }
+    writeLog(`Atualizações do banco a aplicar: ${pending.join(', ')}`);
+  }
+
+  setStatus('Atualizando o banco de dados...');
+  try {
+    await runToEnd(PRISMA_CLI, ['migrate', 'deploy', '--schema', PRISMA_SCHEMA], {
+      DATABASE_URL: databaseUrl,
+      PRISMA_HIDE_UPDATE_MESSAGE: '1',
+      CHECKPOINT_DISABLE: '1',
+    });
+  } catch (error) {
+    if (!preUpdateBackup) throw error;
+    throw new Error(
+      `A atualização do banco de dados não terminou. Os dados de antes da atualização estão guardados e conferidos em:\n${preUpdateBackup.file}\n\n` +
+        'Não use o sistema e procure o suporte com este arquivo e o arquivo de log.',
+      { cause: error },
+    );
+  }
+
+  // Na verificação sem janela (--smoke-test) ninguém responde à pergunta: ela fica para a próxima abertura.
+  if (config.restorePending && !smoke.enabled) {
     await offerRestore(config);
     delete config.restorePending;
     saveConfig(config);
@@ -319,6 +356,7 @@ async function startServices(config) {
     }),
   });
   await waitForApi();
+  return { isNewDatabase, pendingMigrations: pending, preUpdateBackup };
 }
 
 function createSplash() {
@@ -911,6 +949,38 @@ async function boot() {
   }
 }
 
+// ─── Verificação sem janela (--smoke-test) ───────────────────────────────────
+
+async function smokeTest() {
+  const startedAt = Date.now();
+  const report = { ok: false, version: app.getVersion(), dataRoot, startedAt: new Date(startedAt).toISOString() };
+  try {
+    const config = loadConfig();
+    Object.assign(report, await startServices(config));
+    // Rota pública que lê o banco (a mesma da tela de login) e a tela inicial, servida pela própria API.
+    const branding = await fetch(`${APP_URL}/api/settings/branding`);
+    const page = await fetch(`${APP_URL}/`);
+    report.api = { status: branding.status, store: branding.ok ? (await branding.json()).name : null, web: page.status };
+    if (!branding.ok) throw new Error(`A API respondeu ${branding.status}`);
+    if (!page.ok || !(page.headers.get('content-type') ?? '').includes('text/html')) throw new Error(`A tela inicial respondeu ${page.status}`);
+    report.data = await smokeData(dbConnection(config));
+    const left = await backups.pendingMigrations(MIGRATIONS_DIR);
+    if (left.length || report.data.migrations.unfinished.length) {
+      throw new Error(`Atualizações do banco não aplicadas: ${[...left, ...report.data.migrations.unfinished].join(', ')}`);
+    }
+    report.ok = true;
+  } catch (error) {
+    writeLog(`ERRO na verificação: ${error?.stack ?? error}`);
+    report.error = `${error?.message ?? error}${error?.cause ? ` (${error.cause?.message ?? error.cause})` : ''}`;
+  }
+  report.durationMs = Date.now() - startedAt;
+  writeSmokeReport(smoke.report ?? join(logsDir, 'verificacao.json'), report);
+  writeLog(`Verificação ${report.ok ? 'concluída' : 'falhou'} em ${report.durationMs} ms`);
+  await cleanup();
+  cleanedUp = true;
+  app.exit(report.ok ? 0 : 1);
+}
+
 // ─── Encerramento ────────────────────────────────────────────────────────────
 
 let shutdownBackup = null;
@@ -929,7 +999,12 @@ async function cleanup() {
 
 // Uma única instância: abrir o atalho de novo só traz a janela para frente.
 if (!app.requestSingleInstanceLock()) {
-  app.quit();
+  if (smoke.enabled) {
+    writeSmokeReport(smoke.report ?? join(logsDir, 'verificacao.json'), { ok: false, error: 'O sistema já está aberto neste computador' });
+    app.exit(1);
+  } else {
+    app.quit();
+  }
 } else {
   app.on('second-instance', () => {
     if (!mainWindow) return;
@@ -937,7 +1012,7 @@ if (!app.requestSingleInstanceLock()) {
     mainWindow.focus();
   });
 
-  app.whenReady().then(boot);
+  app.whenReady().then(smoke.enabled ? smokeTest : boot);
   app.on('window-all-closed', () => app.quit());
   app.on('before-quit', (event) => {
     if (cleanedUp) return;

@@ -22,3 +22,6 @@ test-results/
 
 # Log da conversa com o assistente (só local)
 log-conversa.md
+
+# Site comercial: fica num repositório próprio
+/site/

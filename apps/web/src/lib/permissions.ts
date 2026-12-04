@@ -22,6 +22,7 @@ export const P = {
   SALES_READ: 'sales:read',
   POS_RETURN: 'pos:return',
   POS_CREDIT: 'pos:credit',
+  SALE_RECONCILE: 'sale:reconcile',
   CUSTOMER_READ: 'customer:read',
   CUSTOMER_WRITE: 'customer:write',
   CUSTOMER_MANAGE: 'customer:manage',

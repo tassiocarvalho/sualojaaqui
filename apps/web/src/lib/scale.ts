@@ -55,10 +55,10 @@ export function parseScaleLabel(code: string, settings: ScaleSettings | null | u
 }
 
 /**
- * Quantidade (3 casas) que faz o total do item bater exatamente com o preço da etiqueta
- * (o caixa calcula preço × quantidade, arredondado em centavos). Se nenhuma bater (produto caro:
- * cada grama vale mais de 1 centavo), a maior quantidade cujo total fica abaixo da etiqueta —
- * o cliente nunca paga mais do que está impresso.
+ * Peso (3 casas) da etiqueta no modo preço: o que faz preço × quantidade bater com o valor impresso
+ * ou, se nenhum bater (produto caro: cada grama vale mais de 1 centavo), o mais próximo dele.
+ * O peso serve para o estoque e para o cupom; o valor cobrado é sempre o da etiqueta (o item vai
+ * para o cupom com `labelPrice`, e o cálculo da venda usa esse valor no lugar de preço × quantidade).
  */
 export function quantityForPrice(priceCents: number, unitPrice: number): number {
   const unitCents = Math.round(unitPrice * 100);
@@ -69,7 +69,5 @@ export function quantityForPrice(priceCents: number, unitPrice: number): number 
       if (candidate > 0 && Math.round((unitCents * candidate) / 1000) === priceCents) return candidate / 1000;
     }
   }
-  let below = base + 20;
-  while (below > 1 && Math.round((unitCents * below) / 1000) > priceCents) below--;
-  return Math.max(below, 1) / 1000;
+  return Math.max(base, 1) / 1000;
 }

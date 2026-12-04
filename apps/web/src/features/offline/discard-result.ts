@@ -9,6 +9,8 @@ export type DiscardResult =
   | { outcome: 'discarded' }
   | { outcome: 'recorded'; number: number | null }
   | { outcome: 'offline' }
+  /** O servidor respondeu sem dizer se o registro existia: nada saiu da fila. */
+  | { outcome: 'unconfirmed' }
   | { outcome: 'busy' };
 
 export function announceDiscard(result: DiscardResult, kind: 'sale' | 'movement') {
@@ -28,6 +30,9 @@ export function announceDiscard(result: DiscardResult, kind: 'sale' | 'movement'
       toast.warning('Sem conexão: não dá para conferir se o registro já chegou ao sistema', {
         description: 'Descarte quando a internet voltar.',
       });
+      return;
+    case 'unconfirmed':
+      toast.warning('O servidor respondeu sem confirmar o descarte', { description: 'Nada saiu da fila. Tente de novo em instantes.' });
       return;
     case 'busy':
       toast.warning('O envio está em andamento. Espere terminar e confira a lista de novo antes de descartar.');

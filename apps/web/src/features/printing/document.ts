@@ -48,6 +48,8 @@ function footer(store: StoreBranding): Block[] {
 }
 
 const saleNumber = (sale: Sale) => (sale.number > 0 ? `Nº ${String(sale.number).padStart(6, '0')}` : 'OFFLINE');
+/** Valor bruto do item como foi cobrado: o total dele mais o desconto do próprio item. */
+const itemGross = (item: { total: number; discount: number }) => Math.round((item.total + item.discount) * 100) / 100;
 
 /** Comprovante de venda não fiscal. */
 export function saleDocument(sale: Sale, store: StoreBranding, options: { copy?: boolean; logo?: string | null } = {}): PrintDocument {
@@ -70,7 +72,9 @@ export function saleDocument(sale: Sale, store: StoreBranding, options: { copy?:
       rows: sale.items.map((item) => ({
         description: `${String(item.position).padStart(3, '0')} ${item.productName}`,
         detail: `${formatNumber(item.quantity)} ${UNIT_SHORT[item.unit]} × ${formatMoney(item.unitPrice)}`,
-        total: formatMoney(Math.round(item.quantity * item.unitPrice * 100) / 100),
+        // Valor cobrado pelo item (total + desconto dele), nunca preço × quantidade refeito: na etiqueta
+        // da balança no modo preço, o valor impresso é o que vale.
+        total: formatMoney(itemGross(item)),
         discount: item.discount > 0 ? `Desconto −${formatMoney(item.discount)}` : undefined,
       })),
     },
@@ -116,7 +120,9 @@ export function quoteDocument(quote: QuoteData, store: StoreBranding, logo: stri
       rows: quote.items.map((item, index) => ({
         description: `${String(index + 1).padStart(3, '0')} ${item.name}`,
         detail: `${formatNumber(item.quantity)} ${UNIT_SHORT[item.unit]} × ${formatMoney(item.unitPrice)}`,
-        total: formatMoney(Math.round(item.quantity * item.unitPrice * 100) / 100),
+        // Valor cobrado pelo item (total + desconto dele), nunca preço × quantidade refeito: na etiqueta
+        // da balança no modo preço, o valor impresso é o que vale.
+        total: formatMoney(itemGross(item)),
         discount: item.discount > 0 ? `Desconto −${formatMoney(item.discount)}` : undefined,
       })),
     },

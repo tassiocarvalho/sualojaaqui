@@ -2,16 +2,18 @@ import { useQuery } from '@tanstack/react-query';
 import { ArrowDownCircle, ArrowUpCircle, CloudOff, LockOpen, Monitor } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
+import { toast } from 'sonner';
 import { Button } from '@/components/ui/Button';
 import { ErrorState, LoadingState } from '@/components/ui/Display';
 import { Field, Input, Textarea } from '@/components/ui/Form';
-import { Modal } from '@/components/ui/Modal';
-import { errorMessage, http, isCanceled } from '@/lib/api';
+import { ConfirmDialog, Modal } from '@/components/ui/Modal';
+import { errorMessage, http, isCanceled, NetworkError, outcomeUnknown } from '@/lib/api';
 import { cn } from '@/lib/cn';
-import { formatDateTime, formatMoney, parseMoney } from '@/lib/format';
+import { formatDateTime, formatDecimal, formatMoney, parseMoney, uuid } from '@/lib/format';
 import { CASH_MOVEMENT_LABELS } from '@/lib/labels';
 import type { CashMovement, CashMovementType, CashSession } from '@/lib/types';
 import { useBranding } from '../../branding/BrandingProvider';
+import { clearAttempt, confirmsAttempt, loadAttempt, saveAttempt, type CashMovementAttempt } from '../cash-movement-attempt';
 import { MoneyInput } from './MoneyInput';
 
 /** Tela de abertura de caixa: nome do terminal e troco inicial (suprimento de abertura). */
@@ -88,7 +90,15 @@ export function OpenCashScreen({
   );
 }
 
-/** Sangria (retirada) ou suprimento (entrada) de dinheiro, com justificativa obrigatória (F6). */
+/** Lançamento devolvido pela API. duplicated: já estava gravado (reenvio), nada foi lançado agora. */
+export type CashMovementResult = CashMovement & { terminal: string; duplicated?: boolean };
+
+/**
+ * Sangria (retirada) ou suprimento (entrada) de dinheiro, com justificativa obrigatória (F6).
+ * O lançamento é guardado no aparelho antes do envio, com um id próprio. Se a resposta se perder, ele
+ * fica travado na tela até o servidor dizer o que aconteceu: reenviar (o servidor devolve o que já
+ * gravou, sem lançar de novo) ou desistir (o servidor confere se ele entrou e, se não, passa a recusá-lo).
+ */
 export function CashMovementModal({
   open,
   session,
@@ -98,86 +108,162 @@ export function CashMovementModal({
   open: boolean;
   session: CashSession;
   onClose: () => void;
-  onDone: (movement: CashMovement & { terminal: string }) => void;
+  onDone: (movement: CashMovementResult) => void;
 }) {
   const [type, setType] = useState<CashMovementType>('WITHDRAWAL');
   const [amount, setAmount] = useState('');
   const [reason, setReason] = useState('');
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(false);
+  /** Enviado sem confirmação do servidor: só pode ser reenviado (mesmo id) ou desistido. */
+  const [pending, setPending] = useState<CashMovementAttempt | null>(null);
+  const [confirmGiveUp, setConfirmGiveUp] = useState(false);
   const value = parseMoney(amount);
   const valid = value > 0 && reason.trim().length >= 3;
+  const pendingLabel = pending ? CASH_MOVEMENT_LABELS[pending.type] : '';
 
   useEffect(() => {
     if (!open) return;
-    setType('WITHDRAWAL');
-    setAmount('');
-    setReason('');
+    const saved = loadAttempt(session.id);
+    setPending(saved);
+    setType(saved?.type ?? 'WITHDRAWAL');
+    setAmount(saved ? formatDecimal(saved.amount) : '');
+    setReason(saved?.reason ?? '');
     setError(undefined);
-  }, [open]);
+    setConfirmGiveUp(false);
+  }, [open, session.id]);
 
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!valid) return;
+  const send = async (attempt: CashMovementAttempt) => {
     setLoading(true);
     setError(undefined);
     try {
-      const movement = await http.post<CashMovement & { terminal: string }>(`/cash/${session.id}/movements`, {
-        type,
-        amount: value,
-        reason: reason.trim(),
-      });
+      saveAttempt(session.id, attempt);
+    } catch {
+      setLoading(false);
+      setError('Não foi possível guardar o lançamento neste aparelho antes de enviar. Confira o armazenamento e tente de novo.');
+      return;
+    }
+    setPending(attempt);
+    try {
+      const movement = await http.post<CashMovementResult>(`/cash/${session.id}/movements`, attempt);
+      if (!confirmsAttempt(movement, attempt)) throw new NetworkError('O servidor respondeu sem confirmar o lançamento');
+      clearAttempt(session.id);
+      setPending(null);
       onDone(movement);
     } catch (e) {
-      if (!isCanceled(e)) setError(errorMessage(e));
+      if (outcomeUnknown(e)) {
+        setError(errorMessage(e));
+      } else {
+        // Recusado (ou a autorização foi cancelada): nada foi gravado, e o formulário volta a ficar livre.
+        clearAttempt(session.id);
+        setPending(null);
+        if (!isCanceled(e)) setError(errorMessage(e));
+      }
     } finally {
       setLoading(false);
     }
   };
 
+  const giveUp = async () => {
+    setConfirmGiveUp(false);
+    if (!pending) return;
+    setLoading(true);
+    setError(undefined);
+    try {
+      const result = await http.post<{ recorded: boolean; movement: CashMovementResult | null }>(`/cash/movements/${pending.id}/discard`);
+      if (typeof result?.recorded !== 'boolean') throw new NetworkError('O servidor respondeu sem confirmar');
+      clearAttempt(session.id);
+      setPending(null);
+      if (result.recorded && result.movement) {
+        onDone(result.movement);
+      } else {
+        toast.success(pending.type === 'WITHDRAWAL' ? 'Sangria descartada: não entra no caixa' : 'Suprimento descartado: não entra no caixa');
+        onClose();
+      }
+    } catch (e) {
+      if (outcomeUnknown(e)) setError('Sem conexão com o servidor: não dá para saber se o lançamento entrou. Tente de novo quando a conexão voltar.');
+      else if (!isCanceled(e)) setError(errorMessage(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (pending) return void send(pending);
+    if (!valid) return;
+    void send({ id: uuid(), type, amount: value, reason: reason.trim() });
+  };
+
   return (
-    <Modal open={open} onClose={onClose} title="Sangria / suprimento" size="sm">
-      <form onSubmit={submit} className="space-y-4">
-        <div className="grid grid-cols-2 gap-2" role="radiogroup">
-          {(['WITHDRAWAL', 'SUPPLY'] as const).map((option) => {
-            const Icon = option === 'WITHDRAWAL' ? ArrowUpCircle : ArrowDownCircle;
-            return (
-              <button
-                key={option}
-                type="button"
-                role="radio"
-                aria-checked={type === option}
-                onClick={() => setType(option)}
-                className={cn(
-                  'flex flex-col items-center gap-1 rounded-lg border px-3 py-3 text-sm font-semibold transition',
-                  type === option ? 'border-brand-600 bg-brand-50 text-brand-800 ring-1 ring-brand-600' : 'border-slate-200 text-slate-600 hover:bg-slate-50',
-                )}
-              >
-                <Icon className="size-5" />
-                {CASH_MOVEMENT_LABELS[option]}
-                <span className="text-xs font-normal text-slate-500">{option === 'WITHDRAWAL' ? 'Retirar dinheiro' : 'Colocar dinheiro'}</span>
-              </button>
-            );
-          })}
-        </div>
-        <div>
-          <label htmlFor="movement-amount" className="mb-1.5 block text-sm font-medium text-slate-700">
-            Valor
-          </label>
-          <MoneyInput id="movement-amount" autoFocus value={amount} onChange={(e) => setAmount(e.target.value)} />
-          {type === 'WITHDRAWAL' && (
-            <p className="mt-1 text-xs text-slate-500">Dinheiro esperado na gaveta: {formatMoney(session.summary.expectedCash)}</p>
+    <>
+      <Modal open={open} onClose={onClose} title="Sangria / suprimento" size="sm">
+        <form onSubmit={submit} className="space-y-4">
+          {pending && !loading && (
+            <div role="status" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">
+              <p className="font-medium">
+                {pendingLabel} de {formatMoney(pending.amount)} sem confirmação do servidor
+              </p>
+              <p className="mt-0.5">
+                O envio ficou sem resposta e pode já ter sido registrado. Envie de novo para conferir: se já entrou, não é lançado outra vez.
+              </p>
+            </div>
           )}
-        </div>
-        <Field label="Justificativa" hint="Obrigatória. Ex.: depósito no cofre, troco do banco.">
-          {(id) => <Textarea id={id} maxLength={200} value={reason} onChange={(e) => setReason(e.target.value)} />}
-        </Field>
-        {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
-        <Button type="submit" size="lg" className="w-full" loading={loading} disabled={!valid}>
-          Registrar {CASH_MOVEMENT_LABELS[type].toLowerCase()}
-        </Button>
-      </form>
-    </Modal>
+          <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Tipo de lançamento">
+            {(['WITHDRAWAL', 'SUPPLY'] as const).map((option) => {
+              const Icon = option === 'WITHDRAWAL' ? ArrowUpCircle : ArrowDownCircle;
+              return (
+                <button
+                  key={option}
+                  type="button"
+                  role="radio"
+                  aria-checked={type === option}
+                  disabled={Boolean(pending)}
+                  onClick={() => setType(option)}
+                  className={cn(
+                    'flex flex-col items-center gap-1 rounded-lg border px-3 py-3 text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-60',
+                    type === option ? 'border-brand-600 bg-brand-50 text-brand-800 ring-1 ring-brand-600' : 'border-slate-200 text-slate-600 hover:bg-slate-50',
+                  )}
+                >
+                  <Icon className="size-5" />
+                  {CASH_MOVEMENT_LABELS[option]}
+                  <span className="text-xs font-normal text-slate-500">{option === 'WITHDRAWAL' ? 'Retirar dinheiro' : 'Colocar dinheiro'}</span>
+                </button>
+              );
+            })}
+          </div>
+          <div>
+            <label htmlFor="movement-amount" className="mb-1.5 block text-sm font-medium text-slate-700">
+              Valor
+            </label>
+            <MoneyInput id="movement-amount" autoFocus value={amount} readOnly={Boolean(pending)} onChange={(e) => setAmount(e.target.value)} />
+            {type === 'WITHDRAWAL' && (
+              <p className="mt-1 text-xs text-slate-500">Dinheiro esperado na gaveta: {formatMoney(session.summary.expectedCash)}</p>
+            )}
+          </div>
+          <Field label="Justificativa" hint="Obrigatória. Ex.: depósito no cofre, troco do banco.">
+            {(id) => <Textarea id={id} maxLength={200} value={reason} readOnly={Boolean(pending)} onChange={(e) => setReason(e.target.value)} />}
+          </Field>
+          {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
+          <Button type="submit" size="lg" className="w-full" loading={loading} disabled={!pending && !valid}>
+            {pending ? 'Enviar de novo' : `Registrar ${CASH_MOVEMENT_LABELS[type].toLowerCase()}`}
+          </Button>
+          {pending && (
+            <Button type="button" variant="outline" className="w-full" disabled={loading} onClick={() => setConfirmGiveUp(true)}>
+              Desistir deste lançamento
+            </Button>
+          )}
+        </form>
+      </Modal>
+      <ConfirmDialog
+        open={confirmGiveUp}
+        title="Desistir deste lançamento?"
+        description={`Antes, o sistema confere no servidor se ${pending?.type === 'SUPPLY' ? 'o suprimento entrou' : 'a sangria entrou'}. Se entrou, nada é desfeito e você vê o lançamento. Se não entrou, ele não será registrado nem se o envio antigo chegar depois: se o dinheiro já saiu ou entrou na gaveta, lance de novo.`}
+        confirmLabel="Desistir"
+        onConfirm={() => void giveUp()}
+        onClose={() => setConfirmGiveUp(false)}
+      />
+    </>
   );
 }
 

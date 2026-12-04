@@ -7,6 +7,7 @@ type Tx = Prisma.TransactionClient;
 const LABELS: Record<DiscardedOperationKind, string> = {
   SALE: 'Esta venda',
   STOCK_MOVEMENT: 'Esta movimentação',
+  CASH_MOVEMENT: 'Esta sangria ou suprimento',
 };
 
 /**

@@ -51,6 +51,14 @@ export class OpenCashDto {
 }
 
 export class CashMovementDto {
+  /**
+   * Gerado no caixa ao lançar. Reenviar o mesmo lançamento (a resposta anterior se perdeu) devolve o
+   * que já foi gravado em vez de lançar de novo. Opcional só para caixas de versões anteriores.
+   */
+  @IsOptional()
+  @IsUUID()
+  id?: string;
+
   @IsEnum(CashMovementType)
   type: CashMovementType;
 
@@ -129,6 +137,16 @@ export class SaleItemDto {
   @ValidateNested()
   @Type(() => DiscountDto)
   discount?: DiscountDto;
+
+  /**
+   * Valor impresso na etiqueta da balança (modo preço). É o que o cliente paga pelo item: o peso em
+   * 3 casas nem sempre dá exatamente esse valor. O cálculo confere se ele bate com o peso e o preço.
+   */
+  @IsOptional()
+  @IsNumber(MONEY, { message: 'Valor da etiqueta inválido' })
+  @Min(0.01, { message: 'Valor da etiqueta inválido' })
+  @Max(MAX_MONEY)
+  labelPrice?: number;
 
   /** Composição observada no balcão, usada para detectar alterações enquanto a venda fica na fila. */
   @IsOptional()
@@ -256,6 +274,21 @@ export class CreateSaleDto {
   @IsOptional()
   @IsUUID()
   expectedOperatorId?: string;
+
+  /**
+   * Conciliação: venda da fila que o servidor recusou e que o gerente atesta (ela aconteceu e foi paga).
+   * Exige a permissão de conciliar (ou a autorização de um gerente) e fica na auditoria com o motivo.
+   */
+  @IsOptional()
+  @IsBoolean()
+  reconcile?: boolean;
+
+  /** Motivo da recusa que a conciliação resolve (vai para a auditoria). */
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(300)
+  reconcileReason?: string;
 }
 
 /** Venda em andamento cancelada inteira no caixa (Esc) antes de finalizar — só para a auditoria. */
