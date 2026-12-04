@@ -1,69 +1,17 @@
-import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
-import pg from 'pg';
-import { PRODUCT, USERS } from './global-setup';
+import { expect, test } from '@playwright/test';
+import { USERS } from './global-setup';
+import { closeOpenedContexts, count, crashAndReopen, newComputer, openPos as openTerminal, sell } from './support';
 
 /**
  * Envio sem resposta: o servidor gravou a venda, mas a resposta não chegou ao caixa (tempo esgotado).
  * A venda fica na fila; ao descartar, o caixa confere no servidor e avisa que ela já está registrada,
  * em vez de dizer que "não será enviada".
  */
-const count = async (table: 'sales' | 'cash_movements') => {
-  const db = new pg.Client({ connectionString: process.env.E2E_DATABASE_URL!.replace('?schema=public', '') });
-  await db.connect();
-  try {
-    return Number((await db.query<{ n: string }>(`SELECT count(*) n FROM ${table}`)).rows[0].n);
-  } finally {
-    await db.end();
-  }
-};
 const salesCount = () => count('sales');
-
-/**
- * Sessão de cada usuário, feita uma vez neste arquivo: a API limita os logins (10 por minuto), e os
- * testes seguintes também entram. Sem o IndexedDB: cada teste começa com a fila do aparelho vazia.
- */
-const sessions = new Map<string, Awaited<ReturnType<BrowserContext['storageState']>>>();
-const contexts = new Set<BrowserContext>();
-test.afterEach(async () => {
-  for (const context of contexts) await context.close();
-  contexts.clear();
-});
+test.afterEach(closeOpenedContexts);
 
 /** Abre o caixa num computador "novo" (contexto próprio) já logado; abre o turno se o terminal não tem um. */
-async function openPos(browser: Browser, user: { username: string; password: string } = USERS.cashier): Promise<Page> {
-  const stored = sessions.get(user.username);
-  const context = await browser.newContext(stored ? { storageState: stored } : {});
-  contexts.add(context);
-  const page = await context.newPage();
-  if (!stored) {
-    await page.goto('/login');
-    await page.getByLabel('Usuário').fill(user.username);
-    await page.getByLabel('Senha', { exact: true }).fill(user.password);
-    await page.getByRole('button', { name: /entrar/i }).click();
-    await expect(page).not.toHaveURL(/\/login/);
-    sessions.set(user.username, await context.storageState());
-  }
-  await page.goto('/caixa');
-  const search = page.getByLabel('Código ou nome do produto');
-  const opening = page.getByLabel(/troco inicial/i);
-  await expect(search.or(opening)).toBeVisible();
-  if (await opening.isVisible()) {
-    await opening.fill('50,00');
-    await page.getByRole('button', { name: /abrir/i }).click();
-  }
-  await expect(search).toBeFocused();
-  return page;
-}
-
-/** Bipa o produto e finaliza no dinheiro (F5 e Enter, como no balcão). */
-async function sell(page: Page) {
-  const search = page.getByLabel('Código ou nome do produto');
-  await search.fill(PRODUCT.barcode);
-  await search.press('Enter');
-  await expect(page.getByText(PRODUCT.name).first()).toBeVisible();
-  await page.keyboard.press('F5');
-  await page.getByRole('dialog').getByRole('textbox').first().press('Enter');
-}
+const openPos = async (browser: Parameters<typeof newComputer>[0], user = USERS.cashier) => openTerminal(await newComputer(browser, { user }));
 
 test('descartar uma venda cujo envio ficou sem resposta avisa que ela já está registrada', async ({ page }) => {
   await page.goto('/login');
@@ -111,18 +59,6 @@ test('descartar uma venda cujo envio ficou sem resposta avisa que ela já está 
     await page.unroute('**/api/sales');
   }
 });
-
-/**
- * O programa fecha no meio do envio: a página é fechada de verdade (nenhum código dela roda depois) e
- * o caixa é aberto de novo no mesmo computador (mesmo armazenamento).
- */
-async function crashAndReopen(page: Page) {
-  const context = page.context();
-  await page.close();
-  const reopened = await context.newPage();
-  await reopened.goto('/caixa');
-  return reopened;
-}
 
 test('o sistema fecha durante o envio e a venda tinha chegado: ao abrir de novo, avisa e não duplica', async ({ browser }) => {
   const page = await openPos(browser);
