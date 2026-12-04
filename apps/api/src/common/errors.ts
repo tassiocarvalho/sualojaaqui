@@ -17,6 +17,13 @@ export enum ErrorCode {
   DISCARDED = 'DISCARDED',
   /** O id de uma venda já gravada chegou com outro conteúdo (outra aba, outro cupom): não é reenvio, é outra venda. */
   SALE_ID_CONFLICT = 'SALE_ID_CONFLICT',
+  /**
+   * A composição de um kit vendido offline não pode ser confirmada (o kit mudou, ou o caixa antigo não a
+   * mandou): o gerente valida os itens que saíram na conciliação. A resposta traz as composições conhecidas.
+   */
+  KIT_VALIDATION_REQUIRED = 'KIT_VALIDATION_REQUIRED',
+  /** A forma de pagamento da venda foi excluída depois dela: recriada com o mesmo nome, a venda entra. */
+  PAYMENT_METHOD_REMOVED = 'PAYMENT_METHOD_REMOVED',
 }
 
 export class AppException extends HttpException {

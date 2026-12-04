@@ -3,11 +3,12 @@ import { useState } from 'react';
 import { toast } from 'sonner';
 import { Button, IconButton } from '@/components/ui/Button';
 import { ConfirmDialog, Modal } from '@/components/ui/Modal';
-import { errorMessage, isCanceled } from '@/lib/api';
+import { ApiError, errorMessage, isCanceled } from '@/lib/api';
 import { formatDateTime, formatMoney, formatQuantity } from '@/lib/format';
 import { MOVEMENT_LABELS } from '@/lib/labels';
 import { useAuth } from '../auth/AuthProvider';
 import { announceDiscard } from './discard-result';
+import { KitValidationDialog, type KitResolution, type KitToValidate } from './KitValidationDialog';
 import { useOffline } from './OfflineProvider';
 
 type Discarding = { kind: 'sale' | 'movement'; id: string; label: string };
@@ -23,12 +24,14 @@ export function PendingQueueModal({ open, onClose }: { open: boolean; onClose: (
   const [discarding, setDiscarding] = useState<Discarding | null>(null);
   const [reconciling, setReconciling] = useState<string | null>(null);
   const [confirmLegacy, setConfirmLegacy] = useState(false);
+  /** Kits da venda que o gerente precisa conferir antes de registrá-la. */
+  const [kitCheck, setKitCheck] = useState<{ saleId: string; kits: KitToValidate[] } | null>(null);
 
   /** Venda paga que o servidor recusou (ou que só o operador dela podia enviar): o gerente atesta e ela entra. */
-  const reconcile = async (id: string) => {
+  const reconcile = async (id: string, kitResolutions?: KitResolution[]) => {
     setReconciling(id);
     try {
-      const result = await reconcileSale(id);
+      const result = await reconcileSale(id, { kitResolutions });
       if (result.outcome === 'recorded') {
         toast.success(
           result.duplicated ? `Esta venda já estava registrada (nº ${result.sale.number})` : `Venda registrada na conciliação (nº ${result.sale.number})`,
@@ -38,7 +41,12 @@ export function PendingQueueModal({ open, onClose }: { open: boolean; onClose: (
         toast.warning('O envio está em andamento. Espere terminar e tente de novo.');
       }
     } catch (error) {
-      if (!isCanceled(error)) toast.error('A venda continua na fila', { description: errorMessage(error) });
+      // Kit cuja composição não pôde ser confirmada: o gerente confere os itens que saíram antes de registrar.
+      if (error instanceof ApiError && error.code === 'KIT_VALIDATION_REQUIRED' && Array.isArray(error.details.kits)) {
+        setKitCheck({ saleId: id, kits: error.details.kits as KitToValidate[] });
+      } else if (!isCanceled(error)) {
+        toast.error('A venda continua na fila', { description: errorMessage(error) });
+      }
     } finally {
       setReconciling(null);
     }
@@ -155,6 +163,16 @@ export function PendingQueueModal({ open, onClose }: { open: boolean; onClose: (
           </ul>
         )}
       </Modal>
+      <KitValidationDialog
+        open={Boolean(kitCheck)}
+        kits={kitCheck?.kits ?? []}
+        onClose={() => setKitCheck(null)}
+        onConfirm={(resolutions) => {
+          const saleId = kitCheck!.saleId;
+          setKitCheck(null);
+          void reconcile(saleId, resolutions);
+        }}
+      />
       <ConfirmDialog
         open={confirmLegacy}
         title="Enviar registros antigos?"

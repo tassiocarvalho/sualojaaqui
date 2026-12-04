@@ -404,7 +404,19 @@ export function PosPage() {
         labelPrice: i.labelPrice,
       })),
       orderDiscount: cart.orderDiscount ?? undefined,
-      payments: payments.map((p) => ({ methodId: p.methodId, amount: p.amount, storeCreditId: p.storeCreditId, installments: p.installments })),
+      payments: payments.map((p) => {
+        // A forma como estava no balcão: se a loja mudar a forma até o envio, a venda fica como foi cobrada.
+        const method = paymentMethods.find((m) => m.id === p.methodId);
+        const snapshot = method && {
+          name: method.name,
+          kind: method.kind,
+          allowsChange: p.allowsChange,
+          requiresCustomer: method.requiresCustomer,
+          feePercent: method.feePercent,
+          settlementDays: method.settlementDays,
+        };
+        return { methodId: p.methodId, amount: p.amount, storeCreditId: p.storeCreditId, installments: p.installments, ...(snapshot && { snapshot }) };
+      }),
       customerId: cart.customer?.id,
       customerDocument: cart.customerDocument ?? undefined,
       removedItems: cart.removed.length ? cart.removed : undefined,

@@ -81,7 +81,7 @@ interface OfflineContextValue {
    */
   submitSale: (sale: PendingSale, options: { headers?: Record<string, string>; timeoutMs: number }) => Promise<SubmitResult>;
   /** Registra uma venda recusada com a autorização do gerente (conciliação, fica na auditoria). */
-  reconcileSale: (id: string) => Promise<ReconcileResult>;
+  reconcileSale: (id: string, extra?: { kitResolutions?: { index: number; components: { productId: string; quantity: number }[] }[] }) => Promise<ReconcileResult>;
   /** retryFailed: tenta de novo também o que deu erro antes (envio pedido pelo usuário). */
   sync: (options?: { retryFailed?: boolean; confirmLegacyOperator?: boolean }) => Promise<void>;
   /** Descarta da fila depois de conferir no servidor se o registro já foi gravado (ver discard-result.ts). */
@@ -343,7 +343,7 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
    * tem a permissão vê o pedido de PIN); os ajustes ficam na auditoria. Sai da fila só com a confirmação.
    */
   const reconcileSale = useCallback(
-    async (id: string): Promise<ReconcileResult> => {
+    async (id: string, extra: { kitResolutions?: { index: number; components: { productId: string; quantity: number }[] }[] } = {}): Promise<ReconcileResult> => {
       if (syncingRef.current) return { outcome: 'busy' };
       let result: ReconcileResult = { outcome: 'busy' };
       try {
@@ -358,6 +358,7 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
                 reconcile: true,
                 reconcileReason: current.error?.slice(0, 300),
                 expectedOperatorId: current.operatorId,
+                ...(extra.kitResolutions?.length && { kitResolutions: extra.kitResolutions }),
               }, { headers: current.authorizationToken ? { 'X-Supervisor-Token': current.authorizationToken } : undefined });
               const confirmed = saleConfirmation(response, id);
               if (!confirmed) throw new UnconfirmedResponseError();

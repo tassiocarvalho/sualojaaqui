@@ -1,6 +1,6 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
-import { CashSessionStatus, DiscardedOperationKind, MovementSource, MovementType, PaymentKind, Prisma, SaleStatus } from '@prisma/client';
+import { CashSessionStatus, DiscardedOperationKind, MovementSource, MovementType, PaymentKind, Prisma, SaleStatus, type PaymentMethod } from '@prisma/client';
 import { AuthUser } from '../../common/auth/auth-user';
 import { OFFLINE_OPERATOR_AUDIENCE, OFFLINE_OPERATOR_TTL_SECONDS, type OfflineOperatorPayload } from '../../common/auth/offline-operator';
 import { hasPermission, Permission } from '../../common/auth/permissions';
@@ -19,7 +19,7 @@ import { SettingsService } from '../settings/settings.service';
 import { StockService } from '../stock/stock.service';
 import { calculateSale, fromCents, SaleRuleError, settlePayments } from './domain/sale-calculator';
 import { saleFingerprint } from './domain/sale-fingerprint';
-import { AbandonSaleDto, CancelSaleDto, CreateSaleDto, ListSalesQueryDto } from './pos.dto';
+import { AbandonSaleDto, CancelSaleDto, CreateSaleDto, ListSalesQueryDto, type PaymentDto } from './pos.dto';
 import { ReceivablesService } from './receivables.service';
 import { saleInclude, toSaleView, type SaleView } from './sale.view';
 import { StoreCreditsService } from './store-credits.service';
@@ -34,7 +34,27 @@ type OperatorProof = 'sender' | 'token' | 'reconciled';
  * a folga só impede usar um comprovante obtido muito depois para assinar uma venda antiga.
  */
 const OPERATOR_CLOCK_SKEW_SECONDS = 12 * 60 * 60;
-type SaleProduct = Prisma.ProductGetPayload<{ include: { kitComponents: { include: { component: { select: { costPrice: true } } } } } }>;
+type SaleProduct = Prisma.ProductGetPayload<{ include: { kitComponents: { include: { component: { select: { costPrice: true; isKit: true } } } } } }>;
+/** Formas de fábrica: o tipo delas nunca muda (ver o cadastro de formas de pagamento). */
+const FACTORY_KINDS: PaymentKind[] = [PaymentKind.CASH, PaymentKind.STORE_CREDIT, PaymentKind.ON_ACCOUNT];
+/** Vale-troca e fiado nunca dão troco. */
+const NO_CHANGE_KINDS: PaymentKind[] = [PaymentKind.STORE_CREDIT, PaymentKind.ON_ACCOUNT];
+/** Forma de pagamento que mudou entre a venda offline e o envio (vai para a auditoria). */
+interface PaymentDivergence {
+  methodId: string;
+  rule: string;
+  changed: string[];
+  atSale: Record<string, unknown>;
+  today: Record<string, unknown>;
+}
+/** Kit cuja composição vendida não pode ser confirmada: vai para a validação do gerente. */
+interface PendingKit {
+  index: number;
+  product: SaleProduct;
+  reason: string;
+  sold: KitPartRef[] | null;
+  versions: { validFrom: Date; validTo: Date | null; components: KitPartRef[] }[];
+}
 const cashClosed = (message = 'Este caixa já foi fechado') => new AppException(HttpStatus.CONFLICT, message, ErrorCode.CASH_CLOSED);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -103,14 +123,14 @@ export class SalesService {
     const productIds = [...new Set(dto.items.map((item) => item.productId))];
     const products = await this.prisma.product.findMany({
       where: { id: { in: productIds } },
-      include: { kitComponents: { include: { component: { select: { costPrice: true } } } } },
+      include: { kitComponents: { include: { component: { select: { costPrice: true, isKit: true } } } } },
     });
     const byId = new Map(products.map((p) => [p.id, p]));
     for (const item of dto.items) if (!byId.has(item.productId)) throw notFound('Produto da venda');
     const { parts, kitChanges } = await this.soldCompositions(dto, byId, offline, reconcile ? adjustments : null);
 
     const divergences = this.checkPrices(dto, byId, offline);
-    const payments = await this.resolvePayments(dto, offline);
+    const { payments, divergences: paymentDivergences } = await this.resolvePayments(dto, offline);
     const customer = await this.resolveCustomer(dto, payments, offline, reconcile ? adjustments : null);
     await this.checkStoreCredits(payments, customer.id, offline);
     const onAccountCents = payments.filter((p) => p.method.kind === PaymentKind.ON_ACCOUNT).reduce((sum, p) => sum + Math.round(p.amount * 100), 0);
@@ -274,6 +294,16 @@ export class SalesService {
         const view = toSaleView(await tx.sale.findUniqueOrThrow({ where: { id: created.id }, include: saleInclude }));
         // Último passo: a venda e o registro dela na auditoria são gravados juntos (ou nenhum).
         const entries = this.saleAuditEntries(view, dto, divergences, user, ip, { operator, proof, afterClose, sessionId: session.id });
+        if (paymentDivergences.length) {
+          entries.push({
+            userId: operator.id,
+            action: 'sale.payment-divergence',
+            entity: 'sale',
+            entityId: view.id,
+            details: toJson({ number: view.number, payments: paymentDivergences }),
+            ip,
+          });
+        }
         if (creditAuthorizedById) {
           entries.push({
             userId: user.id,
@@ -323,86 +353,164 @@ export class SalesService {
 
   /**
    * Composição de cada item: null para produto simples; para kit, os itens que saíram e o custo deles.
-   * O caixa manda a composição que viu na hora da venda. Se o kit mudou depois:
-   *  - venda offline: vale a composição vendida (é a mercadoria que saiu do balcão), desde que o kit
-   *    tenha tido essa composição (histórico em kit_composition_versions); a diferença vai para a
-   *    auditoria e a venda não fica presa na fila. Composição que o kit nunca teve é recusada: não é o
-   *    aparelho que escolhe o que sai do estoque;
-   *  - venda online: é recusada (o kit mudou no meio do atendimento; o operador refaz o item);
-   *  - conciliação (`adjustments` presente): o gerente atesta a venda, e o que seria recusado sai pela
-   *    composição atual do kit, anotado nos ajustes.
+   * O caixa manda a composição que viu na hora da venda:
+   *  - igual à atual: vale a atual;
+   *  - venda online diferente: recusada (o kit mudou no meio do atendimento; o operador refaz o item);
+   *  - venda offline diferente: vale a vendida, se o kit teve essa composição numa época em que o caixa
+   *    podia conhecê-la (kit_composition_versions); a diferença vai para a auditoria;
+   *  - venda offline de um caixa antigo, sem a composição: vale a que estava em vigor na hora da venda,
+   *    se não houve troca perto dela (o relógio do caixa pode estar errado).
+   * Nos demais casos (composição que o kit nunca teve, produto simples que virou kit, item que virou kit
+   * ou saiu do cadastro, troca perto da hora da venda) ninguém escolhe sozinho: a venda pede a validação
+   * do gerente (KIT_VALIDATION_REQUIRED, com as composições conhecidas). Na conciliação, ele informa os
+   * itens que de fato saíram (kitResolutions), e só então o estoque se move.
    */
   private async soldCompositions(dto: CreateSaleDto, byId: Map<string, SaleProduct>, offline: boolean, adjustments: string[] | null) {
     const conflict = (name: string, detail: string) =>
       new AppException(HttpStatus.CONFLICT, `A composição de "${name}" mudou${detail}. Confira o kit e passe o item de novo.`, ErrorCode.CONFLICT);
-    const useCurrent = (name: string, why: string) => adjustments!.push(`Kit "${name}": ${why}; a baixa saiu pela composição atual`);
-    const kitChanges: { index: number; productId: string; name: string; sold: KitPartRef[]; current: KitPartRef[] }[] = [];
-    const plan = dto.items.map((item, index) => {
+    const resolutions = new Map((dto.kitResolutions ?? []).map((r) => [r.index, r.components.map((c) => ({ productId: c.productId, quantity: c.quantity }))]));
+    if (resolutions.size && !adjustments) throw badRequest('Os itens do kit só são validados na conciliação do gerente');
+    if ([...resolutions.keys()].some((index) => index >= dto.items.length)) throw badRequest('O item do kit validado não existe nesta venda');
+
+    const currentOf = (product: SaleProduct): KitPartRef[] =>
+      product.isKit ? product.kitComponents.map((c) => ({ productId: c.componentId, quantity: toNumber(c.quantity) })) : [];
+    type Decision = { refs: KitPartRef[] | null; source: 'current' | 'sold' | 'version' | 'validated' };
+    const decisions: (Decision | null)[] = [];
+    const checks: { index: number; product: SaleProduct; sold: KitPartRef[] | null }[] = [];
+
+    dto.items.forEach((item, index) => {
       const product = byId.get(item.productId)!;
-      const current = product.isKit
-        ? product.kitComponents.map((c) => ({ componentId: c.componentId, quantity: toNumber(c.quantity), costPrice: c.component.costPrice }))
-        : null;
-      const currentRefs = (current ?? []).map((c) => ({ productId: c.componentId, quantity: c.quantity }));
+      const current = currentOf(product);
       const sold = item.kitComponents?.map((c) => ({ productId: c.productId, quantity: c.quantity }));
-      if (!sold || sameParts(sold, currentRefs)) return { current, sold: null };
-      if (!offline) throw conflict(product.name, ' durante a venda');
-      // Era produto simples na venda e virou kit: não há como baixar o "kit" (ele não tem estoque próprio).
-      if (!sold.length) {
-        if (!adjustments) throw conflict(product.name, ' depois da venda (era um produto simples)');
-        useCurrent(product.name, 'era produto simples na venda');
-        return { current, sold: null };
+      const validated = resolutions.get(index);
+      if (validated) {
+        decisions[index] = { refs: validated, source: 'validated' };
+      } else if (!product.isKit && !sold?.length) {
+        decisions[index] = { refs: null, source: 'current' }; // produto simples, vendido como simples
+      } else if (sold && sameParts(sold, current)) {
+        decisions[index] = { refs: current, source: 'current' };
+      } else if (!offline) {
+        // Online o operador está no balcão: um caixa antigo (sem a composição) usa o cadastro de agora.
+        if (sold === undefined) decisions[index] = { refs: current, source: 'current' };
+        else throw conflict(product.name, ' durante a venda');
+      } else {
+        decisions[index] = null;
+        checks.push({ index, product, sold: sold ?? null });
       }
-      kitChanges.push({ index, productId: product.id, name: product.name, sold, current: currentRefs });
-      return { current, sold };
     });
 
     // A composição vendida precisa ser uma que o kit teve numa época em que o caixa podia conhecê-la:
     // o catálogo do aparelho não é mais velho que o comprovante do operador (OFFLINE_OPERATOR_TTL_SECONDS),
     // e o relógio dele pode estar adiantado ou atrasado (OPERATOR_CLOCK_SKEW_SECONDS).
-    if (kitChanges.length) {
-      const at = dto.occurredAt.getTime();
-      const versions = await this.prisma.kitCompositionVersion.findMany({
-        where: {
-          kitId: { in: kitChanges.map((c) => c.productId) },
-          validFrom: { lte: new Date(at + OPERATOR_CLOCK_SKEW_SECONDS * 1000) },
-          OR: [{ validTo: null }, { validTo: { gte: new Date(at - OFFLINE_OPERATOR_TTL_SECONDS * 1000) } }],
-        },
-        select: { kitId: true, components: true },
-      });
-      for (const change of kitChanges) {
-        if (versions.some((v) => v.kitId === change.productId && sameParts(change.sold, v.components as unknown as KitPartRef[]))) continue;
-        if (!adjustments) {
-          throw new AppException(
-            HttpStatus.CONFLICT,
-            `A composição de "${change.name}" enviada pelo caixa não é nenhuma que o kit teve: a venda não pode dar baixa nesses itens.`,
-            ErrorCode.CONFLICT,
+    const pending: PendingKit[] = [];
+    const history = checks.length
+      ? await this.prisma.kitCompositionVersion.findMany({
+          where: { kitId: { in: [...new Set(checks.map((c) => c.product.id))] } },
+          select: { kitId: true, components: true, validFrom: true, validTo: true },
+          orderBy: { validFrom: 'asc' },
+        })
+      : [];
+    const at = dto.occurredAt.getTime();
+    const skew = OPERATOR_CLOCK_SKEW_SECONDS * 1000;
+    for (const check of checks) {
+      const versions = history
+        .filter((v) => v.kitId === check.product.id)
+        .map((v) => ({ validFrom: v.validFrom, validTo: v.validTo, components: v.components as unknown as KitPartRef[] }));
+      if (check.sold) {
+        const known =
+          check.sold.length > 0 &&
+          versions.some(
+            (v) =>
+              v.validFrom.getTime() <= at + skew &&
+              (!v.validTo || v.validTo.getTime() >= at - OFFLINE_OPERATOR_TTL_SECONDS * 1000) &&
+              sameParts(check.sold!, v.components),
           );
+        if (known) decisions[check.index] = { refs: check.sold, source: 'sold' };
+        else {
+          const reason = check.sold.length
+            ? 'a composição enviada pelo caixa não é nenhuma que o kit teve'
+            : 'na hora da venda era um produto simples, e agora é kit';
+          pending.push({ ...check, reason, versions });
         }
-        useCurrent(change.name, 'a composição enviada pelo caixa não é nenhuma que o kit teve');
-        plan[change.index] = { current: plan[change.index].current, sold: null };
+      } else {
+        // Caixa antigo: a composição em vigor na hora da venda, se não mudou perto dela.
+        const near = versions.filter((v) => v.validFrom.getTime() <= at + skew && (!v.validTo || v.validTo.getTime() > at - skew));
+        const distinct = near.filter((v, i) => near.findIndex((w) => sameParts(w.components, v.components)) === i);
+        if (distinct.length === 1 && distinct[0].components.length) decisions[check.index] = { refs: distinct[0].components, source: 'version' };
+        else {
+          const reason = near.length
+            ? 'o caixa não mandou a composição e o kit mudou perto da hora da venda'
+            : 'o caixa não mandou a composição e não há composição registrada para a hora da venda';
+          pending.push({ ...check, reason, versions });
+        }
       }
     }
 
-    const soldIds = [...new Set(plan.flatMap(({ sold }) => (sold ?? []).map((c) => c.productId)))];
-    const soldProducts = soldIds.length
-      ? new Map((await this.prisma.product.findMany({ where: { id: { in: soldIds } }, select: { id: true, costPrice: true, isKit: true } })).map((p) => [p.id, p]))
-      : new Map<string, { id: string; costPrice: Prisma.Decimal; isKit: boolean }>();
-    const parts = plan.map(({ current, sold }, index) => {
-      if (!sold) return current;
-      const name = byId.get(dto.items[index].productId)!.name;
-      const resolved = sold.map((c) => {
-        const component = soldProducts.get(c.productId);
-        return component && !component.isKit ? { componentId: c.productId, quantity: c.quantity, costPrice: component.costPrice } : null;
-      });
-      if (resolved.every((c) => c !== null)) return resolved as NonNullable<(typeof resolved)[number]>[];
-      if (!adjustments) throw conflict(name, ' e um item vendido não existe mais como produto simples');
-      useCurrent(name, 'um item da composição vendida não existe mais como produto simples');
-      plan[index] = { current, sold: null };
-      return current;
+    // Os itens precisam ser produtos simples que existem: um item que virou kit (ou saiu do cadastro) não tem estoque próprio.
+    const refIds = [...new Set(decisions.flatMap((d) => d?.refs?.map((r) => r.productId) ?? []))];
+    const components = new Map(
+      (await this.prisma.product.findMany({ where: { id: { in: refIds } }, select: { id: true, name: true, costPrice: true, isKit: true } })).map((p) => [p.id, p]),
+    );
+    decisions.forEach((decision, index) => {
+      if (!decision?.refs) return;
+      const kitProduct = byId.get(dto.items[index].productId)!;
+      const ids = decision.refs.map((r) => r.productId);
+      const invalid = ids.some((id) => id === kitProduct.id || !components.get(id) || components.get(id)!.isKit) || new Set(ids).size !== ids.length;
+      if (!invalid) return;
+      if (decision.source === 'validated') {
+        throw badRequest(`Itens validados inválidos no kit "${kitProduct.name}": use produtos simples do cadastro, sem repetir e sem o próprio kit`);
+      }
+      if (!offline) throw conflict(kitProduct.name, ': um item dele virou kit ou saiu do cadastro');
+      decisions[index] = null;
+      pending.push({ index, product: kitProduct, reason: 'um item do kit virou kit ou saiu do cadastro', sold: decision.refs, versions: [] });
     });
-    // Para a auditoria: os kits que baixaram a composição vendida (diferente da atual).
-    const accepted = kitChanges.filter((change) => plan[change.index].sold).map(({ index: _index, ...change }) => change);
-    return { parts, kitChanges: accepted };
+
+    if (pending.length) throw await this.kitValidationRequired(pending, currentOf);
+
+    const kitChanges: { productId: string; name: string; source: string; sold: KitPartRef[] | null; current: KitPartRef[]; used: KitPartRef[] }[] = [];
+    const parts = decisions.map((decision, index) => {
+      if (!decision?.refs) return null;
+      const item = dto.items[index];
+      const product = byId.get(item.productId)!;
+      const current = currentOf(product);
+      if (decision.source !== 'current' || !sameParts(decision.refs, current)) {
+        const sold = item.kitComponents?.map((c) => ({ productId: c.productId, quantity: c.quantity })) ?? null;
+        kitChanges.push({ productId: product.id, name: product.name, source: decision.source, sold, current, used: decision.refs });
+        if (decision.source === 'validated') {
+          const list = decision.refs.map((r) => `${r.quantity} × ${components.get(r.productId)!.name}`).join(', ');
+          adjustments?.push(`Kit "${product.name}": composição validada pelo gerente (${list})`);
+        }
+      }
+      return decision.refs.map((ref) => ({ componentId: ref.productId, quantity: ref.quantity, costPrice: components.get(ref.productId)!.costPrice }));
+    });
+    return { parts, kitChanges };
+  }
+
+  /** Recusa que pede a validação do gerente, com o que se sabe de cada kit (nomes dos itens, para ele conferir). */
+  private async kitValidationRequired(pending: PendingKit[], currentOf: (product: SaleProduct) => KitPartRef[]) {
+    const ids = new Set<string>();
+    for (const kit of pending) {
+      for (const ref of [...(kit.sold ?? []), ...currentOf(kit.product), ...kit.versions.flatMap((v) => v.components)]) ids.add(ref.productId);
+    }
+    const names = new Map((await this.prisma.product.findMany({ where: { id: { in: [...ids] } }, select: { id: true, name: true } })).map((p) => [p.id, p.name]));
+    const named = (refs: KitPartRef[]) => refs.map((r) => ({ productId: r.productId, name: names.get(r.productId) ?? 'Produto excluído', quantity: r.quantity }));
+    return new AppException(
+      HttpStatus.CONFLICT,
+      `A composição de ${pending.map((k) => `"${k.product.name}"`).join(', ')} não pode ser confirmada (${pending[0].reason}). ` +
+        'Com o gerente, confira os itens que saíram e registre a venda: nada sai do estoque antes disso.',
+      ErrorCode.KIT_VALIDATION_REQUIRED,
+      {
+        kits: pending.map((kit) => ({
+          index: kit.index,
+          productId: kit.product.id,
+          name: kit.product.name,
+          reason: kit.reason,
+          sold: kit.sold ? named(kit.sold) : null,
+          current: named(currentOf(kit.product)),
+          versions: kit.versions.slice(-5).map((v) => ({ validFrom: v.validFrom, validTo: v.validTo, components: named(v.components) })),
+        })),
+      },
+    );
   }
 
   /**
@@ -571,7 +679,9 @@ export class SalesService {
 
   /**
    * Formas de pagamento da venda (pelo id ou, em vendas offline antigas, pelo código de fábrica).
-   * Online, a forma precisa estar ativa; offline, a venda já aconteceu e é aceita.
+   * Online, vale a forma de hoje, e ela precisa estar ativa. Offline, a venda já aconteceu: vale a forma
+   * como estava no balcão (ver effectiveMethod), mesmo desativada. Forma excluída depois da venda (só uma
+   * forma nunca usada pode ser excluída): recriada com o mesmo nome, ela volta a valer.
    */
   private async resolvePayments(dto: CreateSaleDto, offline: boolean) {
     const ids = dto.payments.flatMap((p) => (p.methodId ? [p.methodId] : []));
@@ -579,12 +689,83 @@ export class SalesService {
     const methods = await this.prisma.paymentMethod.findMany({
       where: { OR: [{ id: { in: ids } }, { code: { in: codes } }] },
     });
-    return dto.payments.map((payment) => {
-      const method = methods.find((m) => (payment.methodId ? m.id === payment.methodId : m.code === payment.method));
-      if (!method) throw badRequest('Forma de pagamento não encontrada');
+    const removed = dto.payments.filter((p) => p.methodId && p.snapshot && !methods.some((m) => m.id === p.methodId)).map((p) => p.snapshot!.name);
+    const recreated = removed.length ? await this.prisma.paymentMethod.findMany({ where: { name: { in: removed, mode: 'insensitive' } } }) : [];
+    const divergences: PaymentDivergence[] = [];
+    const payments = dto.payments.map((payment) => {
+      const method =
+        methods.find((m) => (payment.methodId ? m.id === payment.methodId : m.code === payment.method)) ??
+        (payment.snapshot ? recreated.find((m) => m.name.toLowerCase() === payment.snapshot!.name.toLowerCase()) : undefined);
+      if (!method) {
+        const name = payment.snapshot?.name;
+        throw new AppException(
+          HttpStatus.CONFLICT,
+          name
+            ? `A forma de pagamento "${name}" desta venda foi excluída depois da venda. Recrie a forma com o mesmo nome (Configurações → Formas de pagamento) e envie de novo: a venda continua guardada na fila.`
+            : 'A forma de pagamento desta venda foi excluída depois da venda. A venda continua guardada na fila: confira com o gerente como ela foi paga.',
+          ErrorCode.PAYMENT_METHOD_REMOVED,
+          { methodName: name ?? null },
+        );
+      }
       if (!method.active && !offline) throw badRequest(`A forma de pagamento "${method.name}" está desativada`);
-      return { method, amount: payment.amount, storeCreditId: payment.storeCreditId, installments: payment.installments };
+      return {
+        method: offline ? this.effectiveMethod(method, payment, divergences) : method,
+        amount: payment.amount,
+        storeCreditId: payment.storeCreditId,
+        installments: payment.installments,
+      };
     });
+    return { payments, divergences };
+  }
+
+  /**
+   * A forma de pagamento como valeu no balcão (venda offline). A loja pode ter mudado a forma até o envio
+   * (tipo, troco, cliente obrigatório, taxa, prazo, nome): o valor cobrado, o troco entregue e a natureza
+   * do pagamento são os da venda.
+   *  - Com o registro que o caixa guardou da forma (snapshot): vale o registro. O tipo das formas de
+   *    fábrica (dinheiro, vale-troca e fiado) nunca muda, e uma forma da loja não vira uma delas.
+   *  - Venda de um caixa de versão anterior (sem o registro): vale a forma de hoje, mas troco e cliente
+   *    obrigatório não recusam a venda (eles já aconteceram no balcão); o fiado continua exigindo cliente.
+   * Toda diferença vai para a auditoria (sale.payment-divergence).
+   */
+  private effectiveMethod(method: PaymentMethod, payment: PaymentDto, divergences: PaymentDivergence[]): PaymentMethod {
+    const factory = FACTORY_KINDS.includes(method.kind);
+    const snapshot = payment.snapshot;
+    let effective: PaymentMethod;
+    if (snapshot) {
+      if (!factory && FACTORY_KINDS.includes(snapshot.kind)) throw badRequest(`Registro inválido da forma de pagamento "${snapshot.name}"`);
+      const kind = factory ? method.kind : snapshot.kind;
+      if (snapshot.allowsChange && NO_CHANGE_KINDS.includes(kind)) throw badRequest(`Registro inválido da forma de pagamento "${snapshot.name}"`);
+      effective = {
+        ...method,
+        name: snapshot.name,
+        kind,
+        allowsChange: snapshot.allowsChange,
+        requiresCustomer: kind === PaymentKind.ON_ACCOUNT || snapshot.requiresCustomer,
+        feePercent: new Prisma.Decimal(snapshot.feePercent),
+        settlementDays: snapshot.settlementDays,
+      };
+    } else {
+      effective = {
+        ...method,
+        allowsChange: method.allowsChange || !NO_CHANGE_KINDS.includes(method.kind),
+        requiresCustomer: method.kind === PaymentKind.ON_ACCOUNT,
+      };
+    }
+    const view = (m: PaymentMethod) => ({
+      name: m.name,
+      kind: m.kind,
+      allowsChange: m.allowsChange,
+      requiresCustomer: m.requiresCustomer,
+      feePercent: toNumber(m.feePercent),
+      settlementDays: m.settlementDays,
+    });
+    const [atSale, today] = [view(effective), view(method)];
+    const changed = (Object.keys(today) as (keyof typeof today)[]).filter((key) => atSale[key] !== today[key]);
+    if (changed.length) {
+      divergences.push({ methodId: method.id, rule: snapshot ? 'registro do caixa' : 'caixa de versão anterior: troco e cliente como no balcão', changed, atSale, today });
+    }
+    return effective;
   }
 
   /** Vale-troca: precisa do código, estar ativo e ter saldo (online). O saldo é descontado na transação da venda. */

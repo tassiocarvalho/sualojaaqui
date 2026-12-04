@@ -1,6 +1,6 @@
 import { createStore, del, entries, get, set } from 'idb-keyval';
 import { NetworkError } from '@/lib/api';
-import type { Customer, Discount, MovementType, Product, Sale, Unit } from '@/lib/types';
+import type { Customer, Discount, MovementType, PaymentKind, Product, Sale, Unit } from '@/lib/types';
 
 /**
  * Armazenamento local (IndexedDB) para funcionar sem internet:
@@ -67,8 +67,18 @@ export interface SalePayload {
     labelPrice?: number;
   }[];
   orderDiscount?: Discount;
-  /** methodId: forma cadastrada. method: código de fábrica (vendas offline de versões anteriores). */
-  payments: { methodId?: string; method?: string; amount: number; storeCreditId?: string; installments?: number }[];
+  /**
+   * methodId: forma cadastrada. method: código de fábrica (vendas offline de versões anteriores).
+   * snapshot: a forma como estava no balcão; na venda offline é ela que vale (a forma pode mudar até o envio).
+   */
+  payments: {
+    methodId?: string;
+    method?: string;
+    amount: number;
+    storeCreditId?: string;
+    installments?: number;
+    snapshot?: { name: string; kind: PaymentKind; allowsChange: boolean; requiresCustomer: boolean; feePercent: number; settlementDays: number };
+  }[];
   customerId?: string;
   customerDocument?: string;
   removedItems?: { productId: string; name: string; quantity: number; at: string }[];

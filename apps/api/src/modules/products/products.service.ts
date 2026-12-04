@@ -157,6 +157,7 @@ export class ProductsService {
       throw badRequest('Zere o estoque do produto antes de transformá-lo em kit (kit não tem estoque próprio)');
     }
     if (isKit && (components !== undefined || !current.isKit)) await this.assertComponents(components, id);
+    if (isKit && !current.isKit) await this.assertNotAComponent(this.prisma, id, current.name);
     if (dto.scaleCode !== undefined) await this.assertScaleCode(dto.scaleCode, id);
 
     const enabled = isKit ? false : (dto.replenishmentEnabled ?? current.replenishmentEnabled);
@@ -175,6 +176,8 @@ export class ProductsService {
       if (isKit && !locked.isKit && toNumber(locked.currentStock) !== 0) {
         throw badRequest('Zere o estoque do produto antes de transformá-lo em kit (kit não tem estoque próprio)');
       }
+      // De novo com o produto travado: um kit pode ter passado a usá-lo depois da conferência acima.
+      if (isKit && !locked.isKit) await this.assertNotAComponent(tx, id, current.name);
       if (components !== undefined || (!isKit && current.isKit)) {
         await tx.kitComponent.deleteMany({ where: { kitId: id } });
         if (isKit && components?.length) {
@@ -259,6 +262,18 @@ export class ProductsService {
       maxDailyConsumption: values.maxDailyConsumption ?? 0,
       leadTimeDays: values.leadTimeDays ?? 0,
     };
+  }
+
+  /**
+   * Um produto que é item de algum kit não vira kit: o kit passaria a conter outro kit, e a venda dele
+   * baixaria o "estoque" de um kit (que não tem estoque próprio) em vez dos itens.
+   */
+  private async assertNotAComponent(db: Prisma.TransactionClient, productId: string, name: string) {
+    const parents = await db.kitComponent.findMany({ where: { componentId: productId }, select: { kit: { select: { name: true } } }, take: 3 });
+    if (parents.length) {
+      const kits = parents.map((p) => `"${p.kit.name}"`).join(', ');
+      throw badRequest(`"${name}" é item do kit ${kits}: um kit não pode conter outro. Tire o produto desse kit antes de transformá-lo em kit.`);
+    }
   }
 
   /** Itens do kit: existem, não são kits e não repetem; um kit precisa de ao menos 1 item. */

@@ -1,4 +1,4 @@
-import { CashMovementType, DiscountType, SaleStatus } from '@prisma/client';
+import { CashMovementType, DiscountType, PaymentKind, SaleStatus } from '@prisma/client';
 import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
@@ -157,6 +157,37 @@ export class SaleItemDto {
   kitComponents?: SoldKitComponentDto[];
 }
 
+/**
+ * A forma de pagamento como o caixa a conhecia na hora da venda. Na venda offline, é ela que vale (a forma
+ * pode ter mudado de tipo, troco, cliente obrigatório, taxa ou prazo até o envio): o valor cobrado, o troco
+ * entregue e a natureza do pagamento são os do balcão.
+ */
+export class PaymentSnapshotDto {
+  @Transform(trim)
+  @IsString()
+  @Length(1, 60)
+  name: string;
+
+  @IsEnum(PaymentKind)
+  kind: PaymentKind;
+
+  @IsBoolean()
+  allowsChange: boolean;
+
+  @IsBoolean()
+  requiresCustomer: boolean;
+
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(100)
+  feePercent: number;
+
+  @IsInt()
+  @Min(0)
+  @Max(365)
+  settlementDays: number;
+}
+
 export class PaymentDto {
   /** Forma de pagamento cadastrada. */
   @ValidateIf((dto: PaymentDto) => !dto.method)
@@ -185,6 +216,27 @@ export class PaymentDto {
   @Min(1)
   @Max(24)
   installments?: number;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => PaymentSnapshotDto)
+  snapshot?: PaymentSnapshotDto;
+}
+
+/** Itens de um kit que o gerente confere e valida na conciliação (o que de fato saiu do balcão). */
+export class KitResolutionDto {
+  /** Posição do item na venda (0 = primeiro). */
+  @IsInt()
+  @Min(0)
+  @Max(499)
+  index: number;
+
+  @ValidateNested({ each: true })
+  @Type(() => SoldKitComponentDto)
+  @IsArray()
+  @ArrayMinSize(1, { message: 'Informe os itens que saíram no kit' })
+  @ArrayMaxSize(30)
+  components: SoldKitComponentDto[];
 }
 
 /** Item retirado do cupom antes de finalizar — vai para a auditoria. */
@@ -289,6 +341,14 @@ export class CreateSaleDto {
   @IsString()
   @MaxLength(300)
   reconcileReason?: string;
+
+  /** Conciliação: itens dos kits validados pelo gerente (os que de fato saíram do balcão). */
+  @IsOptional()
+  @ValidateNested({ each: true })
+  @Type(() => KitResolutionDto)
+  @IsArray()
+  @ArrayMaxSize(500)
+  kitResolutions?: KitResolutionDto[];
 }
 
 /** Venda em andamento cancelada inteira no caixa (Esc) antes de finalizar — só para a auditoria. */
