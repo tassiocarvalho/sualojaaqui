@@ -35,6 +35,8 @@ type OperatorProof = 'sender' | 'token' | 'reconciled';
  */
 const OPERATOR_CLOCK_SKEW_SECONDS = 12 * 60 * 60;
 type SaleProduct = Prisma.ProductGetPayload<{ include: { kitComponents: { include: { component: { select: { costPrice: true; isKit: true } } } } } }>;
+/** A venda já foi gravada por um envio simultâneo (ver create). */
+class AlreadyRecorded extends Error {}
 /** Formas de fábrica: o tipo delas nunca muda (ver o cadastro de formas de pagamento). */
 const FACTORY_KINDS: PaymentKind[] = [PaymentKind.CASH, PaymentKind.STORE_CREDIT, PaymentKind.ON_ACCOUNT];
 /** Vale-troca e fiado nunca dão troco. */
@@ -161,6 +163,9 @@ export class SalesService {
         // Descartada da fila do caixa antes de chegar (envio que tinha ficado sem resposta): não entra.
         await lockOperation(tx, dto.id);
         await assertNotDiscarded(tx, dto.id, DiscardedOperationKind.SALE);
+        // O mesmo envio chegou duas vezes ao mesmo tempo: o segundo esperou a trava e encontra o primeiro
+        // gravado. Responde "já registrada" antes de conferir fiado ou estoque de novo (que já contam esta venda).
+        if (await tx.sale.findUnique({ where: { id: dto.id }, select: { id: true } })) throw new AlreadyRecorded();
         // O fechamento do caixa espera esta venda terminar (ou ela encontra o caixa já fechado).
         const status = await lockCashSession(tx, session.id, 'share');
         const afterClose = offline && status === CashSessionStatus.CLOSED;
@@ -340,7 +345,7 @@ export class SalesService {
       });
     } catch (error) {
       // A mesma venda chegou duas vezes ao mesmo tempo (reenvio offline): devolve a que foi gravada.
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+      if (error instanceof AlreadyRecorded || (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')) {
         const duplicate = await this.findExisting(dto.id);
         if (duplicate) return this.duplicateOf(duplicate, fingerprint);
       }

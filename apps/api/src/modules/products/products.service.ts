@@ -117,6 +117,7 @@ export class ProductsService {
     await this.assertCategory(data.categoryId);
 
     const product = await this.prisma.$transaction(async (tx) => {
+      if (isKit && components?.length) await this.lockComponents(tx, components);
       const created = await tx.product.create({
         data: {
           ...data,
@@ -179,6 +180,7 @@ export class ProductsService {
       // De novo com o produto travado: um kit pode ter passado a usá-lo depois da conferência acima.
       if (isKit && !locked.isKit) await this.assertNotAComponent(tx, id, current.name);
       if (components !== undefined || (!isKit && current.isKit)) {
+        if (isKit && components?.length) await this.lockComponents(tx, components);
         await tx.kitComponent.deleteMany({ where: { kitId: id } });
         if (isKit && components?.length) {
           await tx.kitComponent.createMany({ data: components.map((c) => ({ kitId: id, componentId: c.productId, quantity: c.quantity })) });
@@ -274,6 +276,18 @@ export class ProductsService {
       const kits = parents.map((p) => `"${p.kit.name}"`).join(', ');
       throw badRequest(`"${name}" é item do kit ${kits}: um kit não pode conter outro. Tire o produto desse kit antes de transformá-lo em kit.`);
     }
+  }
+
+  /**
+   * Trava os itens do kit (em ordem de id, como as outras travas de produto) e confere de novo, já com
+   * eles travados, que nenhum virou kit: um produto sendo transformado em kit trava a si mesmo, então os
+   * dois cadastros passam um de cada vez e o kit nunca fica com outro kit dentro.
+   */
+  private async lockComponents(tx: Prisma.TransactionClient, components: { productId: string }[]) {
+    const ids = [...new Set(components.map((c) => c.productId))].sort();
+    for (const id of ids) await lockProduct(tx, id);
+    const nested = await tx.product.findFirst({ where: { id: { in: ids }, isKit: true }, select: { name: true } });
+    if (nested) throw badRequest(`"${nested.name}" já é um kit: monte o kit só com produtos simples`);
   }
 
   /** Itens do kit: existem, não são kits e não repetem; um kit precisa de ao menos 1 item. */

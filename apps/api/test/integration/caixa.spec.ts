@@ -110,6 +110,16 @@ describe('turno de caixa', () => {
     expect(await stockOf(rice.id)).toBe(8);
   });
 
+  it('a mesma venda nova enviada duas vezes ao mesmo tempo: grava uma e a outra responde "já registrada"', async () => {
+    const salt = await seedProduct(ctx.prisma, { name: 'Sal 1 kg', sku: 'SAL1', salePrice: 3, stock: 10 });
+    const twice = sale([{ productId: salt.id, quantity: 1, unitPrice: 3 }], [{ methodId: pix.id, amount: 3 }]);
+    const responses = await Promise.all([cashier.post('/sales', twice), cashier.post('/sales', twice)]);
+    expect(responses.map((r) => r.status).sort()).toEqual([201, 201]);
+    expect(responses.map((r) => r.body.duplicated).sort()).toEqual([false, true]);
+    expect(await ctx.prisma.sale.count({ where: { id: twice.id } })).toBe(1);
+    expect(await stockOf(salt.id)).toBe(9);
+  });
+
   it('online, recusa preço diferente do cadastro', async () => {
     const response = await cashier.post('/sales', sale([{ productId: rice.id, quantity: 1, unitPrice: 1 }], [{ methodId: pix.id, amount: 1 }]));
     expect(response.status).toBe(409);
