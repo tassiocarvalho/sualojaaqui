@@ -17,7 +17,7 @@ import { createRequire } from 'node:module';
 import { arch, cpus, freemem, hostname, networkInterfaces, release as osRelease, totalmem, version as osVersion } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BACKUP_FOLDER_NAME, createBackupService, findGoogleDrive, listBackups } from './backup.mjs';
+import { BACKUP_FOLDER_NAME, createBackupService, findGoogleDrive, firstPreUpdateBackup, listBackups, PRE_UPDATE_FOLDER } from './backup.mjs';
 import {
   auditSecret,
   BackupKeyError,
@@ -26,6 +26,7 @@ import {
   dataSecret,
   formatRecoveryKey,
   generateRecoveryKey,
+  isEncryptedBackup,
   parseRecoveryKey,
 } from './backup-crypto.mjs';
 import { createDatabase } from './database.mjs';
@@ -56,8 +57,22 @@ const configPath = join(dataRoot, 'config.json');
 const logsDir = join(dataRoot, 'logs');
 const localBackupDir = join(dataRoot, 'backups');
 /** Backups conferidos feitos antes de cada atualização do banco (fora da rotação diária). */
-const preUpdateBackupDir = join(localBackupDir, 'antes-de-atualizar');
+const preUpdateBackupDir = join(localBackupDir, PRE_UPDATE_FOLDER);
+/** Dados que estavam no sistema antes de uma restauração pedida pelo suporte. */
+const preRestoreBackupDir = join(localBackupDir, 'antes-de-restaurar');
 const smoke = smokeOptions(process.argv);
+/**
+ * Restauração pedida pelo suporte nesta instalação (o backup de antes de uma atualização, por exemplo):
+ *   "VL Estoque.exe" --restaurar-backup              escolhe o arquivo numa janela
+ *   "VL Estoque.exe" --restaurar-backup=<arquivo>
+ * Na verificação sem janela, --smoke-restore=<arquivo> faz o mesmo sem perguntar.
+ */
+const supportRestore = (() => {
+  if (smoke.enabled && smoke.restore) return { file: smoke.restore, interactive: false };
+  const arg = process.argv.find((a) => a === '--restaurar-backup' || a.startsWith('--restaurar-backup='));
+  if (!arg) return null;
+  return { file: arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : null, interactive: true };
+})();
 const tlsDir = join(dataRoot, 'tls');
 const auditAnchorPath = join(dataRoot, 'audit-anchor.json');
 const BACKUP_INTERVAL_MS = 4 * 60 * 60 * 1000;
@@ -94,7 +109,7 @@ let cleanedUp = false;
 // O resto da configuração (pasta do backup, avisos já mostrados) continua legível.
 
 const secret = (bytes) => randomBytes(bytes).toString('base64url');
-const SECRET_FIELDS = ['dbPassword', 'jwtSecret', 'pdvApiKey', 'adminPassword', 'recoveryKey', 'tlsCaKey'];
+const SECRET_FIELDS = ['dbPassword', 'jwtSecret', 'pdvApiKey', 'adminPassword', 'recoveryKey', 'previousRecoveryKeys', 'tlsCaKey'];
 let lastProtected = null; // { json, blob }: evita chamar o DPAPI de novo quando os segredos não mudaram
 
 function loadConfig() {
@@ -294,7 +309,11 @@ async function startServices(config) {
     setStatus('Guardando uma cópia conferida dos dados antes de atualizar...');
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     try {
-      preUpdateBackup = await backups.verifiedBackup(preUpdateBackupDir, config.recoveryKey, `vl-estoque-antes-da-${app.getVersion()}-${stamp}.vlbak`);
+      // Uma abertura anterior já tentou esta atualização e parou no meio: vale o backup de antes dela.
+      preUpdateBackup =
+        firstPreUpdateBackup(preUpdateBackupDir, app.getVersion(), config.recoveryKey) ??
+        (await backups.verifiedBackup(preUpdateBackupDir, config.recoveryKey, `vl-estoque-antes-da-${app.getVersion()}-${stamp}.vlbak`));
+      if (preUpdateBackup.reused) writeLog(`Atualização retomada: vale o backup de antes dela, ${preUpdateBackup.file}`);
     } catch (error) {
       throw new Error(
         'Não foi possível fazer e conferir o backup de antes da atualização, e por isso o banco de dados não foi alterado. ' +
@@ -316,10 +335,13 @@ async function startServices(config) {
     if (!preUpdateBackup) throw error;
     throw new Error(
       `A atualização do banco de dados não terminou. Os dados de antes da atualização estão guardados e conferidos em:\n${preUpdateBackup.file}\n\n` +
-        'Não use o sistema e procure o suporte com este arquivo e o arquivo de log.',
+        'Não use o sistema e procure o suporte com este arquivo e o arquivo de log. Para voltar a esses dados, o suporte abre o ' +
+        'sistema com a opção --restaurar-backup e escolhe esse arquivo.',
       { cause: error },
     );
   }
+
+  const restored = supportRestore ? await restoreInPlace(config, supportRestore) : null;
 
   // Na verificação sem janela (--smoke-test) ninguém responde à pergunta: ela fica para a próxima abertura.
   if (config.restorePending && !smoke.enabled) {
@@ -356,7 +378,67 @@ async function startServices(config) {
     }),
   });
   await waitForApi();
-  return { isNewDatabase, pendingMigrations: pending, preUpdateBackup };
+  return { isNewDatabase, pendingMigrations: pending, preUpdateBackup, restored };
+}
+
+/**
+ * Volta a loja aos dados de um backup nesta instalação (restauração pedida pelo suporte, ver
+ * supportRestore). Os dados atuais vão antes para um backup conferido em backups/antes-de-restaurar:
+ * nada se perde. A chave desta instalação abre os backups dela (inclusive o de antes de uma atualização);
+ * um backup de outra instalação pede a chave de recuperação dela, que passa a valer aqui.
+ */
+async function restoreInPlace(config, { file, interactive }) {
+  let target = file;
+  if (!target && interactive) {
+    const picked = await dialog.showOpenDialog({
+      title: 'Escolher o backup para restaurar',
+      defaultPath: existsSync(preUpdateBackupDir) ? preUpdateBackupDir : localBackupDir,
+      filters: [{ name: 'Backup do V&L Estoque', extensions: ['vlbak', 'gz'] }],
+      properties: ['openFile'],
+    });
+    if (picked.canceled || !picked.filePaths.length) return null;
+    target = picked.filePaths[0];
+  }
+  if (!target || !existsSync(target)) throw new Error(`Backup não encontrado: ${target}`);
+  if (interactive) {
+    const { response } = await dialog.showMessageBox({
+      type: 'warning',
+      title: 'V&L Estoque',
+      message: 'Substituir os dados atuais pelos do backup?',
+      detail: `${target}\n\nAntes, os dados atuais são guardados num backup conferido (pasta "antes-de-restaurar").`,
+      buttons: ['Restaurar', 'Cancelar'],
+      defaultId: 1,
+      cancelId: 1,
+    });
+    if (response !== 0) return null;
+  }
+  const raw = readFileSync(target);
+  let key = null;
+  if (isEncryptedBackup(raw)) {
+    key = knownKeys(config).find((known) => backupMatchesKey(raw, known)) ?? null;
+    if (!key && interactive) key = await recoveryKeyFor(target, config);
+    if (!key) throw new Error('A chave de recuperação desta instalação não abre este backup');
+  }
+  setStatus('Guardando os dados atuais antes de restaurar...');
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const safety = await backups.verifiedBackup(preRestoreBackupDir, config.recoveryKey, `vl-estoque-antes-de-restaurar-${stamp}.vlbak`);
+  setStatus('Restaurando o backup...');
+  const createdAt = await backups.restore(target, key);
+  if (key && key !== config.recoveryKey) {
+    // Backup de outra instalação: a auditoria restaurada confere com a chave dela, que passa a valer aqui.
+    // A chave de antes continua guardada (protegida): é ela que abre o backup dos dados substituídos.
+    config.previousRecoveryKeys = [...new Set([...(config.previousRecoveryKeys ?? []), config.recoveryKey])];
+    config.recoveryKey = key;
+    config.recoveryKeyConfirmed = true;
+    saveConfig(config);
+  }
+  // A âncora da auditoria era do banco substituído: o banco restaurado começa a sua.
+  rmSync(auditAnchorPath, { force: true });
+  // Os usuários vieram do backup: a senha provisória desta instalação não vale, e a pergunta de restaurar já foi respondida.
+  delete config.restorePending;
+  finishFirstAccess(config);
+  writeLog(`Backup restaurado nesta instalação: ${target} (criado em ${createdAt}); dados anteriores em ${safety.file}`);
+  return { file: target, createdAt, previousData: safety.file };
 }
 
 function createSplash() {
@@ -527,10 +609,14 @@ function askRecoveryKey(check) {
   });
 }
 
-/** Lê a chave de um backup protegido: a desta instalação, se servir; senão, pede a chave de recuperação. */
+/** Chaves desta instalação: a atual e as que ela teve antes (uma restauração pode ter trocado a chave). */
+const knownKeys = (config) => [config.recoveryKey, ...(config.previousRecoveryKeys ?? [])].filter(Boolean);
+
+/** Lê a chave de um backup protegido: uma desta instalação, se servir; senão, pede a chave de recuperação. */
 async function recoveryKeyFor(file, config) {
   const raw = readFileSync(file);
-  if (backupMatchesKey(raw, config.recoveryKey)) return config.recoveryKey;
+  const known = knownKeys(config).find((key) => backupMatchesKey(raw, key));
+  if (known) return known;
   return askRecoveryKey((text) => {
     const key = parseRecoveryKey(text);
     if (!key) return { error: 'A chave tem 32 letras e números (8 grupos de 4). Confira o que foi digitado.' };
@@ -566,12 +652,31 @@ async function offerRestore(config) {
     type: 'question',
     title: 'V&L Estoque',
     message: 'Encontramos um backup dos seus dados',
-    detail: `Backup de ${formatDate(latest.modifiedAt)}\n${latest.path}\n\nDeseja restaurar os produtos, movimentações e usuários?`,
-    buttons: ['Restaurar dados', 'Começar do zero'],
+    detail: `${latest.label ?? `Backup de ${formatDate(latest.modifiedAt)}`}\n${latest.path}\n\nDeseja restaurar os produtos, movimentações e usuários?`,
+    buttons: ['Restaurar dados', 'Escolher outro backup…', 'Começar do zero'],
     defaultId: 0,
-    cancelId: 1,
+    cancelId: 2,
   });
-  if (response !== 0) return;
+  if (response === 2) return;
+  if (response === 1) {
+    // Outro arquivo (o de antes de uma atualização, de uma pasta de dados renomeada, de um pendrive...).
+    const picked = await dialog.showOpenDialog({
+      title: 'Escolher o backup para restaurar',
+      defaultPath: dirname(latest.path),
+      filters: [{ name: 'Backup do V&L Estoque', extensions: ['vlbak', 'gz'] }],
+      properties: ['openFile'],
+    });
+    if (picked.canceled || !picked.filePaths.length) return offerRestore(config);
+    const path = picked.filePaths[0];
+    candidates.splice(0, candidates.length, {
+      path,
+      name: basename(path),
+      encrypted: isEncryptedBackup(readFileSync(path)),
+      kind: 'chosen',
+      label: basename(path),
+      modifiedAt: statSync(path).mtime,
+    });
+  }
 
   let key = null; // chave que abriu o backup (reaproveitada nos anteriores, se precisar)
   for (const [index, candidate] of candidates.entries()) {
@@ -964,6 +1069,9 @@ async function smokeTest() {
     if (!branding.ok) throw new Error(`A API respondeu ${branding.status}`);
     if (!page.ok || !(page.headers.get('content-type') ?? '').includes('text/html')) throw new Error(`A tela inicial respondeu ${page.status}`);
     report.data = await smokeData(dbConnection(config));
+    // Homologação: entra com um usuário da loja (só nos testes do instalador; a senha nunca vai para o relatório).
+    const login = process.env.VL_SMOKE_LOGIN;
+    if (login) report.login = await smokeLogin(login);
     const left = await backups.pendingMigrations(MIGRATIONS_DIR);
     if (left.length || report.data.migrations.unfinished.length) {
       throw new Error(`Atualizações do banco não aplicadas: ${[...left, ...report.data.migrations.unfinished].join(', ')}`);
@@ -979,6 +1087,34 @@ async function smokeTest() {
   await cleanup();
   cleanedUp = true;
   app.exit(report.ok ? 0 : 1);
+}
+
+/**
+ * Entra pela API com "usuário:senha" e confere a auditoria com a sessão aberta (só na homologação, com
+ * VL_SMOKE_LOGIN). Usuário de uma versão anterior precisa aceitar o termo novo no primeiro acesso: com
+ * VL_SMOKE_ACCEPT_TERMS=1 (loja de teste), a verificação aceita por ele, como ele faria na tela.
+ */
+async function smokeLogin(credentials) {
+  const [username, ...rest] = credentials.split(':');
+  const headers = { 'content-type': 'application/json', 'x-requested-with': 'XMLHttpRequest' };
+  const response = await fetch(`${APP_URL}/api/auth/login`, { method: 'POST', headers, body: JSON.stringify({ username, password: rest.join(':') }) });
+  const cookie = (response.headers.getSetCookie?.() ?? []).map((c) => c.split(';')[0]).join('; ');
+  const result = { username, status: response.status };
+  if (!response.ok) return result;
+  const session = { ...headers, cookie };
+  let integrity = await fetch(`${APP_URL}/api/audit/integrity`, { headers: session });
+  let body = await integrity.json().catch(() => null);
+  if (integrity.status === 403 && body?.code === 'TERMS_ACCEPTANCE_REQUIRED' && process.env.VL_SMOKE_ACCEPT_TERMS === '1') {
+    const { termsVersion } = await (await fetch(`${APP_URL}/api/legal`)).json();
+    const accepted = await fetch(`${APP_URL}/api/auth/accept-terms`, { method: 'POST', headers: session, body: JSON.stringify({ version: termsVersion }) });
+    result.termsAccepted = accepted.ok;
+    integrity = await fetch(`${APP_URL}/api/audit/integrity`, { headers: session });
+    body = await integrity.json().catch(() => null);
+  }
+  return {
+    ...result,
+    auditIntegrity: integrity.ok ? { ok: body?.ok, problemCount: body?.problemCount } : { status: integrity.status, code: body?.code ?? null },
+  };
 }
 
 // ─── Encerramento ────────────────────────────────────────────────────────────

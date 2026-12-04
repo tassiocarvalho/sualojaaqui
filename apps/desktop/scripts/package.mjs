@@ -6,14 +6,17 @@
  *
  * 1. compila a API e as telas;
  * 2. monta uma pasta "stage" só com o necessário para rodar (sem código-fonte nem ferramentas de desenvolvimento);
- * 3. instala as dependências de produção nessa pasta;
- * 4. empacota com o electron-builder (instalador NSIS).
+ * 3. instala as dependências de produção nessa pasta, nas versões exatas do package-lock.json da raiz
+ *    (as mesmas dos testes): o lockfile do app sai dele (stage-lock.mjs) e "npm ci" instala só o que está nele;
+ * 4. empacota com o electron-builder (instalador NSIS) e grava o SHA-256 do instalador em release/SHA256.txt.
  */
 import { execSync } from 'node:child_process';
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Arch, build, Platform } from 'electron-builder';
+import { stageLockfile } from './stage-lock.mjs';
 
 const desktopDir = join(dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = join(desktopDir, '..', '..');
@@ -25,6 +28,7 @@ const releaseDir = join(desktopDir, 'release');
 const readJson = (path) => JSON.parse(readFileSync(path, 'utf8'));
 const run = (command, cwd = repoRoot) => execSync(command, { cwd, stdio: 'inherit' });
 const step = (message) => console.log(`\n▶ ${message}\n`);
+const sha256 = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
 
 const desktopPkg = readJson(join(desktopDir, 'package.json'));
 const apiPkg = readJson(join(apiDir, 'package.json'));
@@ -45,32 +49,33 @@ if (!process.argv.includes('--skip-prepare')) {
 
   // Dependências de produção: as da API + banco embutido + CLI do Prisma (aplica as migrations).
   const pick = (name) => apiPkg.dependencies[name] ?? apiPkg.devDependencies[name];
-  writeFileSync(
-    join(stageDir, 'package.json'),
-    JSON.stringify(
-      {
-        name: 'vl-estoque',
-        productName: 'VL Estoque',
-        version: desktopPkg.version,
-        description: desktopPkg.description,
-        author: desktopPkg.author,
-        main: 'desktop/main.mjs',
-        dependencies: {
-          ...apiPkg.dependencies,
-          'embedded-postgres': pick('embedded-postgres'),
-          pg: pick('pg'),
-          prisma: pick('prisma'),
-        },
-        overrides: rootPkg.overrides,
-        allowScripts: rootPkg.allowScripts,
-      },
-      null,
-      2,
-    ),
-  );
+  const stagePkg = {
+    name: 'vl-estoque',
+    productName: 'VL Estoque',
+    version: desktopPkg.version,
+    description: desktopPkg.description,
+    author: desktopPkg.author,
+    main: 'desktop/main.mjs',
+    dependencies: {
+      ...apiPkg.dependencies,
+      'embedded-postgres': pick('embedded-postgres'),
+      pg: pick('pg'),
+      prisma: pick('prisma'),
+    },
+    overrides: rootPkg.overrides,
+    allowScripts: rootPkg.allowScripts,
+  };
+  writeFileSync(join(stageDir, 'package.json'), JSON.stringify(stagePkg, null, 2));
+  const lock = stageLockfile(readJson(join(repoRoot, 'package-lock.json')), {
+    name: stagePkg.name,
+    version: stagePkg.version,
+    dependencies: stagePkg.dependencies,
+  });
+  writeFileSync(join(stageDir, 'package-lock.json'), `${JSON.stringify(lock, null, 2)}\n`);
 
-  step('Instalando dependências de produção');
-  run('npm install --omit=dev --no-fund --no-audit --no-package-lock', stageDir);
+  step(`Instalando dependências de produção (${Object.keys(lock.packages).length - 1} pacotes do package-lock.json da raiz)`);
+  run('npm ci --omit=dev --no-fund --no-audit', stageDir);
+  console.log(`Lockfile do app: sha256 ${sha256(join(stageDir, 'package-lock.json'))}`);
   run('npx prisma generate --schema api/prisma/schema.prisma', stageDir);
 }
 
@@ -109,4 +114,12 @@ await build({
   },
 });
 
-console.log(`\n✅ Instalador gerado em ${releaseDir}\n`);
+const setup = join(releaseDir, `VL-Estoque-Setup-${desktopPkg.version}.exe`);
+if (existsSync(setup)) {
+  // O hash identifica o arquivo homologado: é o que se confere antes de entregar à loja.
+  const hash = sha256(setup);
+  writeFileSync(join(releaseDir, 'SHA256.txt'), `${hash}  VL-Estoque-Setup-${desktopPkg.version}.exe\n`);
+  console.log(`\n✅ Instalador gerado: ${setup}\n   SHA-256 ${hash}\n`);
+} else {
+  console.log(`\n✅ Instalador gerado em ${releaseDir}\n`);
+}

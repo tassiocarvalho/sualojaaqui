@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, describe, it } from 'node:test';
-import { listBackups } from '../src/backup.mjs';
+import { gzipSync } from 'node:zlib';
+import { firstPreUpdateBackup, listBackups } from '../src/backup.mjs';
+import { encryptBackup, generateRecoveryKey } from '../src/backup-crypto.mjs';
 import { smokeOptions } from '../src/smoke.mjs';
 import { stageLockfile } from '../scripts/stage-lock.mjs';
 
@@ -31,6 +33,26 @@ describe('backup de antes da atualização', () => {
       ],
     );
     assert.match(found[0].label, /antes da atualização para a 1\.4\.0/);
+  });
+});
+
+describe('abertura que não terminou de atualizar', () => {
+  it('reaproveita o backup de antes de qualquer mudança (o mais antigo legível da versão), sem fazer outro', () => {
+    const folder = join(dir, 'reaproveita');
+    mkdirSync(folder, { recursive: true });
+    const key = generateRecoveryKey();
+    const write = (name, rows) =>
+      writeFileSync(join(folder, name), encryptBackup(gzipSync(JSON.stringify({ format: 1, app: 'vl-estoque', createdAt: '2026-12-04T12:00:00Z', tables: { products: rows } })), key));
+    writeFileSync(join(folder, 'vl-estoque-antes-da-1.4.0-2026-12-04T11-00-00-000Z.vlbak'), 'arquivo pela metade');
+    write('vl-estoque-antes-da-1.4.0-2026-12-04T12-00-00-000Z.vlbak', [{ id: 1 }, { id: 2 }]);
+    write('vl-estoque-antes-da-1.4.0-2026-12-04T13-00-00-000Z.vlbak', [{ id: 1 }]);
+    write('vl-estoque-antes-da-1.3.9-2026-11-01T10-00-00-000Z.vlbak', [{ id: 9 }]);
+
+    const found = firstPreUpdateBackup(folder, '1.4.0', key);
+    assert.equal(found?.file, join(folder, 'vl-estoque-antes-da-1.4.0-2026-12-04T12-00-00-000Z.vlbak'));
+    assert.equal(found?.rows, 2);
+    assert.equal(firstPreUpdateBackup(folder, '1.5.0', key), null);
+    assert.equal(firstPreUpdateBackup(folder, '1.4.0', generateRecoveryKey()), null);
   });
 });
 

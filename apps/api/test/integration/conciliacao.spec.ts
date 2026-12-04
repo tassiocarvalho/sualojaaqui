@@ -105,6 +105,21 @@ describe('kit cuja composição vendida não pode ser confirmada', () => {
     expect(await ctx.prisma.sale.count({ where: { id: payload.id } })).toBe(0);
   });
 
+  it('a validação do gerente só vale para o kit que precisa dela, uma vez por item', async () => {
+    const payload = offlineSale([
+      { productId: a.id, quantity: 1, unitPrice: 5 },
+      { productId: kitId, quantity: 1, unitPrice: 10, kitComponents: [{ productId: c.id, quantity: 2 }] },
+    ], { payments: [{ methodId: cashId, amount: 15 }] });
+    // Produto simples (item 1) não tem a baixa trocada por "itens validados".
+    const simple = await reconcile(payload, { kitResolutions: [{ index: 0, components: [{ productId: c.id, quantity: 1 }] }, { index: 1, components: [{ productId: c.id, quantity: 2 }] }] });
+    expect(simple.status).toBe(400);
+    const twice = await reconcile(payload, { kitResolutions: [{ index: 1, components: [{ productId: c.id, quantity: 2 }] }, { index: 1, components: [{ productId: b.id, quantity: 1 }] }] });
+    expect(twice.status).toBe(400);
+    expect(await ctx.prisma.sale.count({ where: { id: payload.id } })).toBe(0);
+    const right = await reconcile(payload, { kitResolutions: [{ index: 1, components: [{ productId: c.id, quantity: 2 }] }] });
+    expect(right.status, JSON.stringify(right.body)).toBe(201);
+  });
+
   it('venda antiga sem a composição: baixa pela que valia na hora da venda; perto de uma troca, pede validação', async () => {
     const old = await seedProduct(ctx.prisma, { name: 'Coador', sku: 'CONC-D', salePrice: 6, stock: 50 });
     const kitOld = await kit('Kit coador', 'CONC-KIT2', [{ productId: old.id, quantity: 1 }], a.categoryId);

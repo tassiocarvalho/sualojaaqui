@@ -29,15 +29,29 @@ export function loadAttempt(sessionId: string): CashMovementAttempt | null {
   }
 }
 
-/** Grava antes do envio. Sem armazenamento não há como garantir o reenvio: quem chama não envia. */
+/** Outro lançamento deste caixa está sem confirmação (em outra aba): ele é resolvido antes de um novo. */
+export class AttemptPendingError extends Error {
+  constructor(readonly pending: CashMovementAttempt) {
+    super('Há outro lançamento deste caixa sem confirmação do servidor: resolva-o antes de lançar um novo.');
+    this.name = 'AttemptPendingError';
+  }
+}
+
+/**
+ * Grava antes do envio. Sem armazenamento não há como garantir o reenvio: quem chama não envia. Nunca
+ * troca um lançamento sem confirmação por outro (duas abas no mesmo caixa): o primeiro ficaria sem dono.
+ */
 export function saveAttempt(sessionId: string, attempt: CashMovementAttempt) {
+  const current = loadAttempt(sessionId);
+  if (current && current.id !== attempt.id) throw new AttemptPendingError(current);
   localStorage.setItem(key(sessionId), JSON.stringify(attempt));
   notify();
 }
 
-export function clearAttempt(sessionId: string) {
+/** Tira do aparelho só ESTE lançamento (o guardado pode ser outro, de outra aba). */
+export function clearAttempt(sessionId: string, id: string) {
   try {
-    localStorage.removeItem(key(sessionId));
+    if (loadAttempt(sessionId)?.id === id) localStorage.removeItem(key(sessionId));
   } catch {
     /* sem armazenamento: nada guardado */
   }

@@ -80,13 +80,17 @@ export function KitValidationDialog({
     }));
   };
 
+  /** Quantidade digitada: número de 0 em diante (zero tira o item); outro texto não vale. */
+  const quantityOf = (text: string | undefined) => {
+    const value = parseQuantity(text ?? '');
+    return Number.isFinite(value) && value >= 0 && /^\s*\d+([.,]\d{1,3})?\s*$/.test(text ?? '') ? value : null;
+  };
   const resolutions = kits.map((kit) => {
     const pick = chosen[kit.index];
     if (!pick) return null;
-    const parts = optionsFor(kit)[pick.option].parts;
-    const components = parts
-      .map((part) => ({ productId: part.productId, quantity: parseQuantity(pick.quantities[part.productId] ?? '') }))
-      .filter((part) => part.quantity > 0);
+    const parts = optionsFor(kit)[pick.option].parts.map((part) => ({ productId: part.productId, quantity: quantityOf(pick.quantities[part.productId]) }));
+    if (parts.some((part) => part.quantity === null)) return null;
+    const components = parts.filter((part) => part.quantity! > 0) as { productId: string; quantity: number }[];
     return components.length ? { index: kit.index, components } : null;
   });
   const complete = resolutions.every((resolution) => resolution !== null);
@@ -130,10 +134,16 @@ export function KitValidationDialog({
               </div>
               {pick && (
                 <ul className="mt-3 space-y-1.5 border-t border-slate-100 pt-3">
-                  {options[pick.option].parts.map((part) => (
+                  {options[pick.option].parts.map((part) => {
+                    const invalid = quantityOf(pick.quantities[part.productId]) === null;
+                    return (
                     <li key={part.productId} className="flex items-center justify-between gap-3 text-sm">
-                      <span className="min-w-0 truncate text-slate-700">{part.name}</span>
+                      <span className="min-w-0 truncate text-slate-700">
+                        {part.name}
+                        {invalid && <span className="ml-2 text-xs font-medium text-red-600">quantidade inválida</span>}
+                      </span>
                       <input
+                        aria-invalid={invalid}
                         inputMode="decimal"
                         autoComplete="off"
                         aria-label={`Quantidade de ${part.name} que saiu`}
@@ -144,11 +154,12 @@ export function KitValidationDialog({
                             [kit.index]: { ...pick, quantities: { ...pick.quantities, [part.productId]: event.target.value } },
                           }))
                         }
-                        className="h-9 w-24 rounded-md border border-slate-300 px-2 text-right tabular-nums"
+                        className="h-9 w-24 rounded-md border border-slate-300 px-2 text-right tabular-nums aria-[invalid=true]:border-red-500"
                       />
                     </li>
-                  ))}
-                  <li className="text-xs text-slate-500">Quantidade zero tira o item.</li>
+                    );
+                  })}
+                  <li className="text-xs text-slate-500">Quantidade zero tira o item. Pelo menos um item precisa ter saído.</li>
                 </ul>
               )}
             </fieldset>

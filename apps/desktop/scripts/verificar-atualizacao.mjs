@@ -5,15 +5,23 @@
  *   --expected <arquivo>  atualização de uma loja (loja-1.3.1.mjs): backup conferido feito ANTES de mexer no
  *                         banco, todas as atualizações aplicadas e os dados da loja iguais aos de antes
  *   --no-update           abertura seguinte, já atualizada: nada a aplicar e nenhum backup de atualização
+ *   --restored <arquivo>  restauração desse backup pelo suporte: dados iguais aos esperados, dados anteriores guardados
+ *                         num backup conferido, login do usuário da loja e auditoria íntegra
  *
- *   node apps/desktop/scripts/verificar-atualizacao.mjs --report <relatorio.json> (--clean | --expected <arquivo> [--no-update])
+ *   node apps/desktop/scripts/verificar-atualizacao.mjs --report <relatorio.json> (--clean | --expected <arquivo> [--no-update | --restored <backup>])
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { parseArgs } from 'node:util';
 
 const { values } = parseArgs({
-  options: { report: { type: 'string' }, expected: { type: 'string' }, clean: { type: 'boolean' }, 'no-update': { type: 'boolean' } },
+  options: {
+    report: { type: 'string' },
+    expected: { type: 'string' },
+    clean: { type: 'boolean' },
+    'no-update': { type: 'boolean' },
+    restored: { type: 'string' },
+  },
 });
 if (!values.report || (!values.clean && !values.expected)) {
   console.error('Uso: node verificar-atualizacao.mjs --report <relatorio.json> (--clean | --expected <arquivo> [--no-update])');
@@ -39,7 +47,13 @@ if (values.clean) {
 } else {
   const expected = JSON.parse(readFileSync(values.expected, 'utf8'));
   check(report.isNewDatabase === false, 'esperava o banco da loja (não um banco novo)');
-  if (values['no-update']) {
+  if (values.restored) {
+    check(report.restored?.file === values.restored, `restaurou ${report.restored?.file ?? 'nada'} em vez de ${values.restored}`);
+    check(Boolean(report.restored?.previousData) && existsSync(report.restored.previousData), 'os dados de antes da restauração não foram guardados');
+    check(report.login?.status === 200, `login do usuário da loja depois da restauração: ${report.login?.status ?? 'não testado'}`);
+    check(report.login?.auditIntegrity?.ok === true, `auditoria depois da restauração: ${JSON.stringify(report.login?.auditIntegrity)}`);
+  }
+  if (values['no-update'] || values.restored) {
     check(report.pendingMigrations?.length === 0, `já atualizado, mas havia atualizações a aplicar: ${report.pendingMigrations}`);
     check(report.preUpdateBackup === null, 'sem atualização a aplicar, não deveria fazer backup de atualização');
   } else {
@@ -58,7 +72,7 @@ if (problems.length) {
   process.exit(1);
 }
 console.log(
-  `OK (${values.clean ? 'instalação nova' : values['no-update'] ? 'abertura já atualizada' : 'atualização da loja'}): ` +
+  `OK (${values.clean ? 'instalação nova' : values.restored ? 'restauração do backup' : values['no-update'] ? 'abertura já atualizada' : 'atualização da loja'}): ` +
     `versão ${report.version}, ${report.data.migrations.applied} atualizações do banco, ${report.durationMs} ms` +
     (report.preUpdateBackup ? `, backup conferido ${report.preUpdateBackup.file} (${report.preUpdateBackup.rows} registros)` : ''),
 );

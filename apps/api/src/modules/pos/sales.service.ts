@@ -375,6 +375,7 @@ export class SalesService {
       new AppException(HttpStatus.CONFLICT, `A composição de "${name}" mudou${detail}. Confira o kit e passe o item de novo.`, ErrorCode.CONFLICT);
     const resolutions = new Map((dto.kitResolutions ?? []).map((r) => [r.index, r.components.map((c) => ({ productId: c.productId, quantity: c.quantity }))]));
     if (resolutions.size && !adjustments) throw badRequest('Os itens do kit só são validados na conciliação do gerente');
+    if (resolutions.size !== (dto.kitResolutions?.length ?? 0)) throw badRequest('O mesmo item do kit foi validado duas vezes');
     if ([...resolutions.keys()].some((index) => index >= dto.items.length)) throw badRequest('O item do kit validado não existe nesta venda');
 
     const currentOf = (product: SaleProduct): KitPartRef[] =>
@@ -387,10 +388,7 @@ export class SalesService {
       const product = byId.get(item.productId)!;
       const current = currentOf(product);
       const sold = item.kitComponents?.map((c) => ({ productId: c.productId, quantity: c.quantity }));
-      const validated = resolutions.get(index);
-      if (validated) {
-        decisions[index] = { refs: validated, source: 'validated' };
-      } else if (!product.isKit && !sold?.length) {
+      if (!product.isKit && !sold?.length) {
         decisions[index] = { refs: null, source: 'current' }; // produto simples, vendido como simples
       } else if (sold && sameParts(sold, current)) {
         decisions[index] = { refs: current, source: 'current' };
@@ -452,25 +450,39 @@ export class SalesService {
     }
 
     // Os itens precisam ser produtos simples que existem: um item que virou kit (ou saiu do cadastro) não tem estoque próprio.
-    const refIds = [...new Set(decisions.flatMap((d) => d?.refs?.map((r) => r.productId) ?? []))];
+    const validatedIds = [...resolutions.values()].flatMap((refs) => refs.map((r) => r.productId));
+    const refIds = [...new Set([...decisions.flatMap((d) => d?.refs?.map((r) => r.productId) ?? []), ...validatedIds])];
     const components = new Map(
       (await this.prisma.product.findMany({ where: { id: { in: refIds } }, select: { id: true, name: true, costPrice: true, isKit: true } })).map((p) => [p.id, p]),
     );
+    const validParts = (kitId: string, refs: KitPartRef[]) => {
+      const ids = refs.map((r) => r.productId);
+      return new Set(ids).size === ids.length && ids.every((id) => id !== kitId && components.get(id) && !components.get(id)!.isKit);
+    };
     decisions.forEach((decision, index) => {
       if (!decision?.refs) return;
       const kitProduct = byId.get(dto.items[index].productId)!;
-      const ids = decision.refs.map((r) => r.productId);
-      const invalid = ids.some((id) => id === kitProduct.id || !components.get(id) || components.get(id)!.isKit) || new Set(ids).size !== ids.length;
-      if (!invalid) return;
-      if (decision.source === 'validated') {
-        throw badRequest(`Itens validados inválidos no kit "${kitProduct.name}": use produtos simples do cadastro, sem repetir e sem o próprio kit`);
-      }
+      if (validParts(kitProduct.id, decision.refs)) return;
       if (!offline) throw conflict(kitProduct.name, ': um item dele virou kit ou saiu do cadastro');
       decisions[index] = null;
       pending.push({ index, product: kitProduct, reason: 'um item do kit virou kit ou saiu do cadastro', sold: decision.refs, versions: [] });
     });
 
-    if (pending.length) throw await this.kitValidationRequired(pending, currentOf);
+    // A validação do gerente vale só para os kits que precisam dela: um item já confirmado (ou um produto
+    // simples) não tem a baixa trocada na conciliação.
+    const needed = new Set(pending.map((kit) => kit.index));
+    for (const index of resolutions.keys()) {
+      if (!needed.has(index)) throw badRequest(`O item ${index + 1} da venda não precisa de validação: a composição dele já foi confirmada`);
+    }
+    const unresolved = pending.filter((kit) => !resolutions.has(kit.index));
+    if (unresolved.length) throw await this.kitValidationRequired(unresolved, currentOf);
+    for (const kit of pending) {
+      const refs = resolutions.get(kit.index)!;
+      if (!validParts(kit.product.id, refs)) {
+        throw badRequest(`Itens validados inválidos no kit "${kit.product.name}": use produtos simples do cadastro, sem repetir e sem o próprio kit`);
+      }
+      decisions[kit.index] = { refs, source: 'validated' };
+    }
 
     const kitChanges: { productId: string; name: string; source: string; sold: KitPartRef[] | null; current: KitPartRef[]; used: KitPartRef[] }[] = [];
     const parts = decisions.map((decision, index) => {

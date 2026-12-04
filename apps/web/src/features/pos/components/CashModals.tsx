@@ -14,7 +14,15 @@ import { CASH_MOVEMENT_LABELS } from '@/lib/labels';
 import type { CashMovement, CashMovementType, CashSession } from '@/lib/types';
 import { useBranding } from '../../branding/BrandingProvider';
 import { salesOutbox } from '../../offline/offline-store';
-import { clearAttempt, confirmsAttempt, loadAttempt, saveAttempt, type CashMovementAttempt } from '../cash-movement-attempt';
+import {
+  AttemptPendingError,
+  clearAttempt,
+  confirmsAttempt,
+  loadAttempt,
+  saveAttempt,
+  usePendingAttempt,
+  type CashMovementAttempt,
+} from '../cash-movement-attempt';
 import { MoneyInput } from './MoneyInput';
 
 /** Tela de abertura de caixa: nome do terminal e troco inicial (suprimento de abertura). */
@@ -123,32 +131,48 @@ export function CashMovementModal({
   const valid = value > 0 && reason.trim().length >= 3;
   const pendingLabel = pending ? CASH_MOVEMENT_LABELS[pending.type] : '';
 
-  useEffect(() => {
-    if (!open) return;
-    const saved = loadAttempt(session.id);
+  const showPending = (saved: CashMovementAttempt | null) => {
     setPending(saved);
     setType(saved?.type ?? 'WITHDRAWAL');
     setAmount(saved ? formatDecimal(saved.amount) : '');
     setReason(saved?.reason ?? '');
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    showPending(loadAttempt(session.id));
     setError(undefined);
     setConfirmGiveUp(false);
   }, [open, session.id]);
+
+  // Um lançamento sem confirmação que aparece em outra aba enquanto este diálogo está aberto passa a ser
+  // o deste diálogo: ele é resolvido antes de qualquer lançamento novo.
+  const stored = usePendingAttempt(open ? session.id : undefined);
+  useEffect(() => {
+    if (open && !loading && stored && stored.id !== pending?.id) showPending(stored);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stored?.id]);
 
   const send = async (attempt: CashMovementAttempt) => {
     setLoading(true);
     setError(undefined);
     try {
       saveAttempt(session.id, attempt);
-    } catch {
+    } catch (e) {
       setLoading(false);
-      setError('Não foi possível guardar o lançamento neste aparelho antes de enviar. Confira o armazenamento e tente de novo.');
+      if (e instanceof AttemptPendingError) {
+        showPending(e.pending);
+        setError(e.message);
+      } else {
+        setError('Não foi possível guardar o lançamento neste aparelho antes de enviar. Confira o armazenamento e tente de novo.');
+      }
       return;
     }
     setPending(attempt);
     try {
       const movement = await http.post<CashMovementResult>(`/cash/${session.id}/movements`, attempt);
       if (!confirmsAttempt(movement, attempt)) throw new NetworkError('O servidor respondeu sem confirmar o lançamento');
-      clearAttempt(session.id);
+      clearAttempt(session.id, attempt.id);
       setPending(null);
       onDone(movement);
     } catch (e) {
@@ -156,12 +180,12 @@ export function CashMovementModal({
         setError(errorMessage(e));
       } else if (e instanceof ApiError && e.code === 'CASH_CLOSED') {
         // O turno foi fechado (em outro aparelho) sem este lançamento: ele não entra mais neste caixa.
-        clearAttempt(session.id);
+        clearAttempt(session.id, attempt.id);
         setPending(null);
         setError('Este caixa já foi fechado e o lançamento não entrou nele. Se o dinheiro mudou de mãos, a diferença aparece no fechamento: avise o gerente.');
       } else {
         // Recusado (ou a autorização foi cancelada): nada foi gravado, e o formulário volta a ficar livre.
-        clearAttempt(session.id);
+        clearAttempt(session.id, attempt.id);
         setPending(null);
         if (!isCanceled(e)) setError(errorMessage(e));
       }
@@ -178,7 +202,7 @@ export function CashMovementModal({
     try {
       const result = await http.post<{ recorded: boolean; movement: CashMovementResult | null }>(`/cash/movements/${pending.id}/discard`);
       if (typeof result?.recorded !== 'boolean') throw new NetworkError('O servidor respondeu sem confirmar');
-      clearAttempt(session.id);
+      clearAttempt(session.id, pending.id);
       setPending(null);
       if (result.recorded && result.movement) {
         onDone(result.movement);

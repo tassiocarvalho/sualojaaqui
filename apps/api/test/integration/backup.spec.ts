@@ -268,4 +268,28 @@ describe('backup e restauração', () => {
       rmSync(newer, { recursive: true, force: true });
     }
   });
+
+  it('backup de uma versão sem caixa (1.3.x): as formas de pagamento e as categorias de despesa de fábrica voltam', async () => {
+    const key = generateRecoveryKey();
+    const file = await service.backup(join(dir, 'sem-caixa'), key);
+    const payload = backupModule.readBackup(file, key);
+    // A 1.3.x não tinha formas de pagamento nem contas a pagar: o arquivo não traz essas tabelas.
+    delete payload.tables.payment_methods;
+    delete payload.tables.expense_categories;
+    for (const table of ['sales', 'sale_items', 'sale_payments', 'payables', 'customer_receipts', 'receivables', 'store_credits', 'sale_returns', 'sale_return_items', 'cash_movements', 'cash_sessions', 'receipt_allocations', 'store_credit_entries']) {
+      payload.tables[table] = [];
+    }
+    const oldFile = join(dir, 'versao-sem-caixa.vlbak');
+    writeFileSync(oldFile, cryptoModule.encryptBackup(gzipSync(JSON.stringify(payload)), key));
+
+    await service.restore(oldFile, key);
+
+    const methods = await ctx.prisma.paymentMethod.findMany({ orderBy: { position: 'asc' }, select: { code: true, kind: true, active: true, allowsChange: true, requiresCustomer: true } });
+    expect(methods.map((m) => m.code)).toEqual(['CASH', 'PIX', 'CREDIT_CARD', 'DEBIT_CARD', 'MEAL_VOUCHER', 'FOOD_VOUCHER', 'STORE_CREDIT', 'ON_ACCOUNT', 'CHECK', 'OTHER']);
+    expect(methods.find((m) => m.code === 'CASH')).toMatchObject({ kind: 'CASH', active: true, allowsChange: true });
+    expect(methods.find((m) => m.code === 'ON_ACCOUNT')).toMatchObject({ kind: 'ON_ACCOUNT', requiresCustomer: true });
+    const categories = await ctx.prisma.expenseCategory.findMany({ select: { code: true, name: true } });
+    expect(categories).toHaveLength(9);
+    expect(categories).toContainEqual({ code: 'MERCHANDISE', name: 'Compra de mercadorias' });
+  });
 });

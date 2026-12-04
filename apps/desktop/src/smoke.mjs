@@ -13,9 +13,19 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import pg from 'pg';
 
+/**
+ * --smoke-test: verificação sem janela. --smoke-report=<arquivo>: onde gravar o relatório.
+ * --smoke-restore=<arquivo>: restaura esse backup (com a chave desta instalação) antes de subir a API,
+ * como o suporte faz para voltar a loja ao estado de antes de uma atualização.
+ */
 export function smokeOptions(argv) {
-  const report = argv.find((arg) => arg.startsWith('--smoke-report='));
-  return { enabled: argv.includes('--smoke-test'), report: report ? report.slice('--smoke-report='.length) : null };
+  const value = (name) => {
+    const arg = argv.find((a) => a.startsWith(`${name}=`));
+    return arg ? arg.slice(name.length + 1) : null;
+  };
+  const options = { enabled: argv.includes('--smoke-test'), report: value('--smoke-report') };
+  const restore = value('--smoke-restore');
+  return restore ? { ...options, restore } : options;
 }
 
 /** O que o relatório mostra do banco: o bastante para conferir que nada se perdeu na atualização. */

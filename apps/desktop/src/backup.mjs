@@ -18,6 +18,9 @@ export const BACKUP_FOLDER_NAME = 'VL Estoque - Backups';
 const FILE_PATTERN = /^vl-estoque-(\d{4}-\d{2}-\d{2})\.vlbak$/;
 /** Formato anterior, sem criptografia: só lido na restauração e apagado depois do primeiro backup protegido. */
 const LEGACY_PATTERN = /^vl-estoque-(\d{4}-\d{2}-\d{2})\.json\.gz$/;
+/** Subpasta dos backups conferidos feitos antes de cada atualização do banco (fora da rotação diária). */
+export const PRE_UPDATE_FOLDER = 'antes-de-atualizar';
+const PRE_UPDATE_PATTERN = /^vl-estoque-antes-da-(.+)-\d{4}-\d{2}-\d{2}T[\d-]+Z\.vlbak$/;
 const KEEP_DAYS = 30;
 /** Backups conferidos de antes de cada atualização do banco: ficam os últimos. */
 const KEEP_PRE_UPDATE = 5;
@@ -66,6 +69,37 @@ const RESTORE_BACKFILLS = [
     sql: `UPDATE "stock_movements" m SET "unitCost" = p."costPrice"
           FROM "products" p WHERE p.id = m."productId" AND m.type = 'OUT_LOSS' AND m."unitCost" IS NULL`,
   },
+  // 20261017120000_clientes_formas_pagamento e 20261018130100_formas_vale_fiado: as formas de fábrica (a
+  // restauração apaga tudo antes de carregar; um backup de antes do caixa não as traz, e o caixa ficaria
+  // sem como receber). Mesmas formas, posições e regras que as migrations deixam.
+  {
+    table: 'payment_methods',
+    sql: `INSERT INTO "payment_methods" ("id", "code", "name", "kind", "active", "allowsChange", "requiresCustomer", "position", "updatedAt") VALUES
+            (gen_random_uuid(), 'CASH',         'Dinheiro',             'CASH',         true,  true,  false, 1,  CURRENT_TIMESTAMP),
+            (gen_random_uuid(), 'PIX',          'PIX',                  'PIX',          true,  false, false, 2,  CURRENT_TIMESTAMP),
+            (gen_random_uuid(), 'CREDIT_CARD',  'Cartão de crédito',    'CREDIT_CARD',  true,  false, false, 3,  CURRENT_TIMESTAMP),
+            (gen_random_uuid(), 'DEBIT_CARD',   'Cartão de débito',     'DEBIT_CARD',   true,  false, false, 4,  CURRENT_TIMESTAMP),
+            (gen_random_uuid(), 'MEAL_VOUCHER', 'Vale-alimentação',     'VOUCHER',      true,  false, false, 5,  CURRENT_TIMESTAMP),
+            (gen_random_uuid(), 'FOOD_VOUCHER', 'Vale-refeição',        'VOUCHER',      true,  false, false, 6,  CURRENT_TIMESTAMP),
+            (gen_random_uuid(), 'STORE_CREDIT', 'Vale-troca / crédito', 'STORE_CREDIT', true,  false, false, 7,  CURRENT_TIMESTAMP),
+            (gen_random_uuid(), 'ON_ACCOUNT',   'Fiado / crediário',    'ON_ACCOUNT',   true,  false, true,  8,  CURRENT_TIMESTAMP),
+            (gen_random_uuid(), 'CHECK',        'Cheque',               'CHECK',        false, false, false, 9,  CURRENT_TIMESTAMP),
+            (gen_random_uuid(), 'OTHER',        'Outros',               'OTHER',        false, false, false, 10, CURRENT_TIMESTAMP)`,
+  },
+  // 20261018120000_compras_contas_a_pagar: as categorias de despesa de fábrica.
+  {
+    table: 'expense_categories',
+    sql: `INSERT INTO "expense_categories" ("id", "code", "name") VALUES
+            (gen_random_uuid(), 'MERCHANDISE', 'Compra de mercadorias'),
+            (gen_random_uuid(), NULL, 'Aluguel'),
+            (gen_random_uuid(), NULL, 'Energia elétrica'),
+            (gen_random_uuid(), NULL, 'Água'),
+            (gen_random_uuid(), NULL, 'Internet e telefone'),
+            (gen_random_uuid(), NULL, 'Salários e encargos'),
+            (gen_random_uuid(), NULL, 'Impostos e taxas'),
+            (gen_random_uuid(), NULL, 'Manutenção'),
+            (gen_random_uuid(), NULL, 'Outras despesas')`,
+  },
   // 20261203120000_kit_versoes_e_descartes
   {
     table: 'kit_composition_versions',
@@ -95,16 +129,38 @@ export function findGoogleDrive() {
   });
 }
 
-/** Backups da pasta, do mais recente para o mais antigo. `encrypted: false` = formato antigo. */
+/**
+ * Backups da pasta, do mais recente para o mais antigo: os diários e, na subpasta antes-de-atualizar,
+ * os conferidos de antes de cada atualização do banco (é por eles que o suporte volta a loja ao estado
+ * de antes de uma atualização). `encrypted: false` = formato antigo, sem proteção.
+ */
 export function listBackups(dir) {
   if (!dir || !existsSync(dir)) return [];
-  return readdirSync(dir)
+  const files = (folder) => {
+    try {
+      return readdirSync(folder);
+    } catch {
+      return [];
+    }
+  };
+  const date = (path) => statSync(path).mtime;
+  const daily = files(dir)
     .filter((name) => FILE_PATTERN.test(name) || LEGACY_PATTERN.test(name))
     .map((name) => {
       const path = join(dir, name);
-      return { path, name, encrypted: FILE_PATTERN.test(name), modifiedAt: statSync(path).mtime };
-    })
-    .sort((a, b) => b.modifiedAt - a.modifiedAt);
+      const modifiedAt = date(path);
+      return { path, name, encrypted: FILE_PATTERN.test(name), kind: 'daily', label: `Backup de ${modifiedAt.toLocaleString('pt-BR')}`, modifiedAt };
+    });
+  const preUpdateDir = join(dir, PRE_UPDATE_FOLDER);
+  const preUpdate = files(preUpdateDir)
+    .filter((name) => PRE_UPDATE_PATTERN.test(name))
+    .map((name) => {
+      const path = join(preUpdateDir, name);
+      const modifiedAt = date(path);
+      const version = PRE_UPDATE_PATTERN.exec(name)[1];
+      return { path, name, encrypted: true, kind: 'pre-update', label: `Backup de antes da atualização para a ${version} (${modifiedAt.toLocaleString('pt-BR')})`, modifiedAt };
+    });
+  return [...daily, ...preUpdate].sort((a, b) => b.modifiedAt - a.modifiedAt);
 }
 
 /**
@@ -124,6 +180,29 @@ export function readBackup(file, recoveryKey) {
     throw new Error('Arquivo não é um backup do V&L Estoque');
   }
   return payload;
+}
+
+/**
+ * Backup de antes da atualização para esta versão já feito numa abertura anterior que não terminou de
+ * atualizar (a migration falhou no meio). O mais antigo que abre com a chave é o de antes de qualquer
+ * mudança: é ele que vale, e não um novo, que já pegaria o banco meio atualizado. null se não houver.
+ */
+export function firstPreUpdateBackup(dir, version, recoveryKey) {
+  if (!dir || !existsSync(dir)) return null;
+  const prefix = `vl-estoque-antes-da-${version}-`;
+  const names = readdirSync(dir)
+    .filter((name) => name.startsWith(prefix) && PRE_UPDATE_PATTERN.test(name))
+    .sort(); // o carimbo de data e hora no nome ordena do mais antigo para o mais novo
+  for (const name of names) {
+    const file = join(dir, name);
+    try {
+      const { tables } = readBackup(file, recoveryKey);
+      return { file, tables: Object.keys(tables).length, rows: Object.values(tables).reduce((sum, rows) => sum + rows.length, 0), reused: true };
+    } catch {
+      // arquivo que não abre (gravação interrompida, outra chave): procura o seguinte
+    }
+  }
+  return null;
 }
 
 // Datas e horários lidos como o texto exato do banco: convertê-los para Date do JavaScript

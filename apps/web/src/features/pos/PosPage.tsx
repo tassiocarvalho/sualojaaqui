@@ -242,13 +242,23 @@ export function PosPage() {
           void sync();
           return;
         }
-        const recorded = await http.get<Sale>(`/sales/${saleId}`).catch(() => null);
+        const answer = await http.get<Sale>(`/sales/${saleId}`).then(
+          (sale) => ({ sale, missing: false }),
+          (error: unknown) => ({ sale: null, missing: error instanceof ApiError && error.status === 404 }),
+        );
         if (canceled) return;
-        if (recorded?.id === saleId) {
-          release(`A venda nº ${recorded.number} já está registrada`, 'Ela foi finalizada antes de o sistema fechar. O cupom foi liberado para a próxima venda.');
-        } else {
+        if (answer.sale?.id === saleId) {
+          release(`A venda nº ${answer.sale.number} já está registrada`, 'Ela foi finalizada antes de o sistema fechar. O cupom foi liberado para a próxima venda.');
+        } else if (answer.missing) {
           // Não está na fila nem no servidor: o envio foi recusado (ou nem começou), e o cupom volta a valer.
           dispatch({ type: 'unlock' });
+        } else if (loadCart(terminal).sending) {
+          // Sem resposta do servidor e o cupom já tinha ido para o envio: ele pode ter sido gravado. Não volta
+          // a ser finalizável (seria a mesma venda outra vez); sai da tela para a conferência posterior.
+          release(
+            'Não foi possível conferir a venda anterior agora',
+            'Ela tinha sido finalizada e pode já estar registrada. O cupom foi liberado: confira em Vendas do caixa (F7) quando a conexão voltar.',
+          );
         }
       } finally {
         if (!canceled) setCheckingRestored(false);
@@ -393,8 +403,19 @@ export function PosPage() {
     if (printer.autoPrint) void printer.printSale(sale);
   };
 
+  /** Um envio por vez: a trava do cupom só aparece na próxima renderização. */
+  const finalizing = useRef(false);
   const finalize = async (payments: PaymentLine[]) => {
-    if (!session || !user || busy) return;
+    if (!session || !user || busy || finalizing.current) return;
+    finalizing.current = true;
+    try {
+      await submitCoupon(payments, session, user);
+    } finally {
+      finalizing.current = false;
+    }
+  };
+
+  const submitCoupon = async (payments: PaymentLine[], session: CashSession, user: { id: string; name: string }) => {
     const payload: SalePayload = {
       id: cart.saleId,
       sessionId: session.id,

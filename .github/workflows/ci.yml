@@ -131,7 +131,12 @@ jobs:
           $setup = @(Get-ChildItem apps/desktop/release -Filter 'VL-Estoque-Setup-*.exe')
           if ($setup.Count -ne 1) { throw "Esperava um instalador em apps/desktop/release, encontrei $($setup.Count)" }
           $setup = $setup[0].FullName
-          (Get-FileHash $setup -Algorithm SHA256).Hash | Set-Content -Encoding ascii apps/desktop/release/SHA256.txt
+          # O hash gravado na geração precisa ser o do arquivo instalado aqui (e guardado como artefato).
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          $recorded = (Get-Content apps/desktop/release/SHA256.txt).Split(' ')[0]
+          if ($hash -ne $recorded) { throw "SHA-256 do instalador ($hash) diferente do gravado na geração ($recorded)" }
+          Write-Host "Instalador homologado: $(Split-Path $setup -Leaf) SHA-256 $hash"
+          "SETUP_SHA256=$hash" >> $env:GITHUB_ENV
           $dir = Join-Path $env:RUNNER_TEMP 'vl-estoque-app'
           $install = Start-Process -FilePath $setup -ArgumentList '/S', "/D=$dir" -PassThru
           $null = $install.Handle # sem abrir o handle logo, o PowerShell perde o código de saída
@@ -164,6 +169,17 @@ jobs:
           # A abertura seguinte já não tem o que atualizar: nenhum backup de atualização a mais.
           $again = Invoke-Verificacao -Name 'loja-1.3.1-de-novo' -Root $root
           node apps/desktop/scripts/verificar-atualizacao.mjs --report $again --expected $expected --no-update
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "PRE_UPDATE_BACKUP=$((Get-Content $report -Raw | ConvertFrom-Json).preUpdateBackup.file)" >> $env:GITHUB_ENV
+      - name: Restaurar o backup de antes da atualização (dados, login e auditoria)
+        shell: pwsh
+        run: |
+          . apps/desktop/scripts/ci-verificar.ps1
+          if (-not (Test-Path $env:PRE_UPDATE_BACKUP)) { throw "Backup de antes da atualização não encontrado: $env:PRE_UPDATE_BACKUP" }
+          $root = Join-Path $env:RUNNER_TEMP 'loja-1.3.1'
+          # O suporte volta a loja ao estado de antes da atualização; a dona entra com a senha de sempre.
+          $report = Invoke-Verificacao -Name 'loja-1.3.1-restaurada' -Root $root -ExtraArgs "--smoke-restore=$env:PRE_UPDATE_BACKUP" -Login 'dona:Senha-da-Loja-131'
+          node apps/desktop/scripts/verificar-atualizacao.mjs --report $report --expected (Join-Path $env:RUNNER_TEMP 'loja-1.3.1-esperado.json') --restored $env:PRE_UPDATE_BACKUP
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Instalar de novo por cima (atualização do programa instalado)
         shell: pwsh
