@@ -10,12 +10,16 @@ import { closeOpenedContexts, count, newComputer, openPos, productStock, query, 
  */
 test.afterEach(closeOpenedContexts);
 
+/** Espera uma promessa com limite e motivo (sem isso, um travamento vira só "test timeout"). */
+const within = <T>(promise: Promise<T>, what: string, ms = 20_000) =>
+  Promise.race([promise, new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`Tempo esgotado esperando: ${what}`)), ms))]);
+
 /** Segura o envio da venda (POST /sales) até o teste liberar; depois ele segue para o servidor. */
 async function holdSale(page: Page) {
   let release!: () => void;
   const released = new Promise<void>((resolve) => (release = resolve));
   let held!: () => void;
-  const isHeld = new Promise<void>((resolve) => (held = resolve));
+  const isHeld = within(new Promise<void>((resolve) => (held = resolve)), 'o envio da venda (POST /sales) sair do caixa');
   await page.route('**/api/sales', async (route) => {
     if (route.request().method() !== 'POST') return route.fallback();
     held();
@@ -83,6 +87,8 @@ test('duas abas no mesmo cupom: a segunda não finaliza nem altera a venda em en
   await expect(second.getByText(PRODUCT.name).first()).toBeVisible(); // o mesmo cupom, aberto na outra aba
   const [salesBefore, stockBefore] = [await count('sales'), await productStock()];
 
+  // O operador age na aba da frente (aba de trás tem animações e foco pausados pelo navegador).
+  await first.bringToFront();
   const { isHeld, release } = await holdSale(first);
   await confirmPayment(first);
   await isHeld;
@@ -95,6 +101,7 @@ test('duas abas no mesmo cupom: a segunda não finaliza nem altera a venda em en
   expect((await storedCart(second))?.items).toEqual([expect.objectContaining({ quantity: 1 })]);
 
   release();
+  await first.bringToFront();
   await expect(first.getByText('Caixa livre')).toBeVisible();
   await expect(second.getByText('Caixa livre')).toBeVisible();
   expect((await storedCart(second))?.saleId ?? null).not.toBe(saleId);
