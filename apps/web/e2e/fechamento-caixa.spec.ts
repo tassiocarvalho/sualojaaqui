@@ -1,11 +1,13 @@
 import { expect, test, type Page } from '@playwright/test';
+import { USERS } from './global-setup';
 import { closeOpenedContexts, count, newComputer, openPos, query, registerMovement } from './support';
 
 /**
  * Fechamento do caixa com uma sangria ou um suprimento sem confirmação do servidor (o envio caiu).
  * O turno só fecha depois que o lançamento é resolvido: recuperado pelo mesmo id (se o servidor gravou),
  * reenviado (se o dinheiro já mudou de mãos) ou descartado com segurança. A gaveta conta o lançamento
- * uma única vez. Cada teste usa um terminal próprio, aberto com R$ 50,00.
+ * uma única vez. Cada teste usa um terminal próprio, aberto com R$ 50,00, com quem pode lançar
+ * sangria e suprimento sem pedir o supervisor (o reenvio com autorização está nos testes da API).
  */
 test.afterEach(closeOpenedContexts);
 
@@ -53,7 +55,7 @@ for (const [lostResponse, terminal, registered] of [
   ['depois de gravar', 'CX-FECHA-DEPOIS', /suprimento de R\$\s?5,00 já estava registrado/i],
 ] as const) {
   test(`suprimento sem confirmação (resposta perdida ${lostResponse}): o turno só fecha depois do reenvio, e a gaveta conta uma vez`, async ({ browser }) => {
-    const page = await openPos(await newComputer(browser, { terminal }));
+    const page = await openPos(await newComputer(browser, { user: USERS.admin, terminal }));
     const closing = await supplyWithoutConfirmation(page, lostResponse);
 
     // Resolve pelo próprio fechamento: o mesmo lançamento (mesmo id) vai de novo ao servidor.
@@ -72,7 +74,7 @@ for (const [lostResponse, terminal, registered] of [
 
 test('suprimento que não chegou ao servidor e não aconteceu: o descarte libera o fechamento sem lançar nada', async ({ browser }) => {
   const terminal = 'CX-FECHA-DESCARTE';
-  const page = await openPos(await newComputer(browser, { terminal }));
+  const page = await openPos(await newComputer(browser, { user: USERS.admin, terminal }));
   const closing = await supplyWithoutConfirmation(page, 'antes de gravar');
 
   await closing.getByRole('button', { name: /resolver/i }).click();

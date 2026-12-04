@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/Button';
 import { ErrorState, LoadingState } from '@/components/ui/Display';
 import { Field, Input, Textarea } from '@/components/ui/Form';
 import { ConfirmDialog, Modal } from '@/components/ui/Modal';
-import { errorMessage, http, isCanceled, NetworkError, outcomeUnknown } from '@/lib/api';
+import { ApiError, errorMessage, http, isCanceled, NetworkError, outcomeUnknown } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { formatDateTime, formatDecimal, formatMoney, parseMoney, uuid } from '@/lib/format';
 import { CASH_MOVEMENT_LABELS } from '@/lib/labels';
@@ -153,6 +153,11 @@ export function CashMovementModal({
     } catch (e) {
       if (outcomeUnknown(e)) {
         setError(errorMessage(e));
+      } else if (e instanceof ApiError && e.code === 'CASH_CLOSED') {
+        // O turno foi fechado (em outro aparelho) sem este lançamento: ele não entra mais neste caixa.
+        clearAttempt(session.id);
+        setPending(null);
+        setError('Este caixa já foi fechado e o lançamento não entrou nele. Se o dinheiro mudou de mãos, a diferença aparece no fechamento: avise o gerente.');
       } else {
         // Recusado (ou a autorização foi cancelada): nada foi gravado, e o formulário volta a ficar livre.
         clearAttempt(session.id);
@@ -272,12 +277,17 @@ export function CloseCashModal({
   open,
   sessionId,
   pendingSales,
+  pendingMovement,
+  onResolveMovement,
   onClose,
   onClosed,
 }: {
   open: boolean;
   sessionId: string;
   pendingSales: number;
+  /** Sangria ou suprimento sem confirmação do servidor: o turno só fecha depois de resolvido. */
+  pendingMovement: CashMovementAttempt | null;
+  onResolveMovement: () => void;
   onClose: () => void;
   onClosed: (session: CashSession) => void;
 }) {
@@ -304,7 +314,7 @@ export function CloseCashModal({
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (Number.isNaN(countedValue) || pendingSales > 0) return;
+    if (Number.isNaN(countedValue) || pendingSales > 0 || pendingMovement) return;
     setLoading(true);
     setError(undefined);
     try {
@@ -377,13 +387,33 @@ export function CloseCashModal({
             <Field label="Observação (opcional)">
               {(id) => <Textarea id={id} maxLength={300} value={note} onChange={(e) => setNote(e.target.value)} />}
             </Field>
+            {pendingMovement && (
+              <div role="alert" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">
+                <p className="font-medium">
+                  {CASH_MOVEMENT_LABELS[pendingMovement.type]} de {formatMoney(pendingMovement.amount)} sem confirmação do servidor
+                </p>
+                <p className="mt-0.5">
+                  Resolva antes de fechar: o lançamento pode já ter entrado no caixa, ou o dinheiro pode já ter mudado de mãos.
+                </p>
+                <Button type="button" size="sm" variant="outline" className="mt-2" onClick={onResolveMovement}>
+                  Resolver agora
+                </Button>
+              </div>
+            )}
             {pendingSales > 0 && (
               <p className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">
                 Há {pendingSales} venda(s) feita(s) sem internet ainda não enviada(s). Aguarde o envio para fechar.
               </p>
             )}
             {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
-            <Button type="submit" variant="danger" size="lg" className="w-full" loading={loading} disabled={Number.isNaN(countedValue) || pendingSales > 0}>
+            <Button
+              type="submit"
+              variant="danger"
+              size="lg"
+              className="w-full"
+              loading={loading}
+              disabled={Number.isNaN(countedValue) || pendingSales > 0 || Boolean(pendingMovement)}
+            >
               Fechar caixa e imprimir
             </Button>
           </div>

@@ -36,6 +36,7 @@ import { usePaymentMethods } from '../payment-methods/api';
 import { usePrinter } from '../printing/usePrinter';
 import { cashKey, invalidateSalesData, readTerminal, saveTerminal, useCurrentCash } from './api';
 import { cartReducer, loadCart, saveCart, type CartState } from './cart';
+import { usePendingAttempt } from './cash-movement-attempt';
 import { CashMovementModal, CloseCashModal, OpenCashScreen } from './components/CashModals';
 import { CustomerPickerModal } from './components/CustomerPickerModal';
 import { PaymentModal } from './components/PaymentModal';
@@ -240,6 +241,7 @@ export function PosPage() {
   const selectedIndex = cart.items.findIndex((i) => i.key === cart.selectedKey);
   const selected = selectedIndex >= 0 ? cart.items[selectedIndex] : null;
   const sessionPendingSales = session ? pendingSales.filter((s) => s.payload.sessionId === session.id).length : 0;
+  const pendingMovement = usePendingAttempt(session?.id);
 
   const focusSearch = useCallback(() => requestAnimationFrame(() => searchRef.current?.focus()), []);
   const closeModal = useCallback(() => {
@@ -864,6 +866,8 @@ export function PosPage() {
           open
           sessionId={session.id}
           pendingSales={sessionPendingSales}
+          pendingMovement={pendingMovement}
+          onResolveMovement={() => setModal('cashMovement')}
           onClose={closeModal}
           onClosed={(closed) => {
             toast.success('Caixa fechado');
