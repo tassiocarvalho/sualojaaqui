@@ -37,10 +37,17 @@ foi reproduzido por um teste que falhava (RED) antes da correção (GREEN), em c
 
 - Local: lint e typecheck limpos; unidade 117 (API) + 12 (desktop); integração 13 arquivos, 90 testes; E2E 25
   passaram (2 pulados: capturas do site).
-- CI, execução 47362316165 (commit a69c0ef): os quatro jobs verdes. Instalador homologado
-  `VL-Estoque-Setup-1.4.0.exe`, SHA-256 `58c438fa15a78b4564824907ac9a18c24134f0fd80650fbfceb4bc879db723e1`.
-  Um teste E2E (duas abas no mesmo cupom) precisou de repetição: o teste agia na aba de trás, onde o navegador
-  pausa animações e foco. Corrigido para agir na aba da frente, com esperas limitadas; 30 de 30 em repetição local.
+- CI, execução 47362316165 (commit a69c0ef): os quatro jobs verdes, com um teste E2E (duas abas no mesmo cupom)
+  instável: o teste agia na aba de trás, onde o navegador pausa animações e foco. Corrigido para agir na aba da
+  frente, com esperas limitadas; 30 de 30 em repetição local.
+- CI, execução 47366021098 (commit a05fb57, o homologado): os quatro jobs verdes, nenhum teste instável (E2E 25
+  de 25). Instalação nova, atualização da 1.3.1 com backup conferido (20 registros), segunda abertura,
+  restauração do backup de antes da atualização (dados, login, auditoria) e reinstalação por cima: OK.
+  Instalador homologado (artefato `instalador-windows` dessa execução): `VL-Estoque-Setup-1.4.0.exe`,
+  SHA-256 `c0e6a8999a8888e97a85ccc72ffc9e5838aaed5d70dafa928dfdb31f8274ecfa`.
+- As dependências do instalador são fixadas pelo package-lock.json da raiz (o mesmo conteúdo a cada geração),
+  mas o .exe não é idêntico byte a byte entre gerações (datas gravadas pelo empacotador): o arquivo entregue é
+  identificado pelo SHA-256 acima, e não por uma nova geração.
 
 ## Lacunas conhecidas
 
