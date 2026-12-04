@@ -121,6 +121,7 @@ export const confirmsMovement = (response: unknown, id: string) =>
   typeof response === 'object' && response !== null && (response as { movement?: { id?: unknown } }).movement?.id === id;
 
 const salesInFlight = new Set<string>();
+const saleLockName = (id: string) => `sualojaaqui-sale-${id}`;
 
 /**
  * Um envio de cada venda por vez, entre abas e entre o envio do balcão e a fila: com `ifAvailable`, quem
@@ -133,7 +134,7 @@ export async function withSaleLock<T>(
   options: { ifAvailable?: boolean } = {},
 ): Promise<{ acquired: true; value: T } | { acquired: false }> {
   if (navigator.locks) {
-    return navigator.locks.request(`sualojaaqui-sale-${id}`, { ifAvailable: options.ifAvailable ?? false }, async (lock) =>
+    return navigator.locks.request(saleLockName(id), { ifAvailable: options.ifAvailable ?? false }, async (lock) =>
       lock ? { acquired: true as const, value: await work() } : { acquired: false as const },
     );
   }
@@ -158,6 +159,18 @@ export const outbox = {
     if (current) await set(id, { ...current, error }, outboxStore);
   },
 };
+
+/** Alguém está enviando esta venda agora (outra aba, a fila, ou esta tela antes de sair e voltar). */
+export async function isSaleBeingSent(id: string) {
+  if (navigator.locks?.query) {
+    const { held = [] } = await navigator.locks.query();
+    return held.some((lock) => lock.name === saleLockName(id));
+  }
+  return salesInFlight.has(id);
+}
+
+/** Espera quem está enviando esta venda terminar. */
+export const waitForSaleIdle = (id: string) => withSaleLock(id, async () => undefined);
 
 export const salesOutbox = {
   async list(): Promise<PendingSale[]> {

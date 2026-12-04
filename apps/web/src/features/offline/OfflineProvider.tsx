@@ -24,6 +24,17 @@ import {
 export type SubmitResult = { outcome: 'recorded'; sale: Sale; duplicated: boolean } | { outcome: 'queued' };
 export type ReconcileResult = { outcome: 'recorded'; sale: Sale; duplicated: boolean } | { outcome: 'gone' } | { outcome: 'busy' };
 
+/**
+ * O cupom já foi entregue ao envio (em outra aba, ou antes de o sistema fechar) e está guardado no
+ * aparelho: a venda gravada ali não é trocada por outra com o mesmo id.
+ */
+export class SaleAlreadySubmittedError extends Error {
+  constructor() {
+    super('Este cupom já foi finalizado (em outra aba ou antes de o sistema fechar). Ele está guardado neste computador e é conferido com o servidor.');
+    this.name = 'SaleAlreadySubmittedError';
+  }
+}
+
 /** Não foi possível gravar a venda no aparelho antes do envio: ela não é enviada (não haveria como retomá-la). */
 export class LocalSaveError extends Error {
   constructor() {
@@ -58,8 +69,10 @@ function announceRecovered(sale: Sale, duplicated: boolean, total: number) {
 interface OfflineContextValue {
   online: boolean;
   pending: PendingMovement[];
-  /** Vendas do caixa feitas sem internet, aguardando envio. */
+  /** Vendas do caixa feitas sem internet, aguardando envio (sem as que acabaram de ir para o envio do balcão). */
   pendingSales: PendingSale[];
+  /** Todas as vendas guardadas no aparelho, inclusive as que estão sendo enviadas agora: o fechamento do turno espera todas. */
+  queuedSales: PendingSale[];
   syncing: boolean;
   enqueue: (movement: PendingMovement) => Promise<void>;
   /**
@@ -139,6 +152,7 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
   const [online, setOnline] = useState(navigator.onLine);
   const [pending, setPending] = useState<PendingMovement[]>([]);
   const [pendingSales, setPendingSales] = useState<PendingSale[]>([]);
+  const [queuedSales, setQueuedSales] = useState<PendingSale[]>([]);
   const [syncing, setSyncing] = useState(false);
   const syncingRef = useRef(false);
   const channel = useRef<BroadcastChannel | null>(null);
@@ -147,6 +161,7 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
     const [movements, sales] = await Promise.all([outbox.list(), salesOutbox.list()]);
     setPending(movements);
     setPendingSales(visibleSales(sales));
+    setQueuedSales(sales);
   }, []);
 
   useEffect(() => {
@@ -283,11 +298,18 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
       // A trava vem antes da gravação: a fila nunca vê esta venda "em envio" sem o balcão segurando a trava
       // (a não ser que o programa feche no meio, e aí a fila retoma o mesmo envio).
       const attempt = await withSaleLock(sale.id, async (): Promise<SubmitResult> => {
+        // A venda guardada no aparelho não muda: um cupom já entregue ao envio não é trocado por outro.
+        let existing: PendingSale | undefined;
         try {
-          await salesOutbox.add({ ...sale, state: 'sending', attemptedAt: new Date().toISOString(), error: undefined });
+          existing = await salesOutbox.get(sale.id);
+          if (!existing) await salesOutbox.add({ ...sale, state: 'sending', attemptedAt: new Date().toISOString(), error: undefined });
         } catch {
           throw new LocalSaveError();
         }
+        if (existing) throw new SaleAlreadySubmittedError();
+        // As outras abas passam a contar esta venda (o fechamento do turno espera por ela).
+        channel.current?.postMessage(null);
+        void reload().catch(() => undefined);
         try {
           // Online quem vende é quem está logado: o comprovante do operador só vai no envio da fila.
           const { operatorToken: _proof, ...body } = sale.payload;
@@ -412,8 +434,8 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
   const refreshCatalog = useCallback(() => refreshCatalogFromApi(), []);
 
   const value = useMemo(
-    () => ({ online, pending, pendingSales, syncing, enqueue, submitSale, reconcileSale, sync, discard, discardSale, refreshCatalog }),
-    [online, pending, pendingSales, syncing, enqueue, submitSale, reconcileSale, sync, discard, discardSale, refreshCatalog],
+    () => ({ online, pending, pendingSales, queuedSales, syncing, enqueue, submitSale, reconcileSale, sync, discard, discardSale, refreshCatalog }),
+    [online, pending, pendingSales, queuedSales, syncing, enqueue, submitSale, reconcileSale, sync, discard, discardSale, refreshCatalog],
   );
   return <OfflineContext.Provider value={value}>{children}</OfflineContext.Provider>;
 }

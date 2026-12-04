@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { USERS } from './global-setup';
+import { PRODUCT, USERS } from './global-setup';
 import { closeOpenedContexts, count, crashAndReopen, newComputer, openPos as openTerminal, sell } from './support';
 
 /**

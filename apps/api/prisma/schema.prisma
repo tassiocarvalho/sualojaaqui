@@ -398,6 +398,9 @@ model Sale {
   removedItems           Json?
   /// Registrada sem internet e sincronizada depois.
   offline                Boolean       @default(false)
+  /// Impressão digital do conteúdo enviado pelo caixa (itens, pagamentos, cliente, hora): o reenvio da
+  /// mesma venda tem a mesma; outra venda com o mesmo id é recusada. Vazia nas vendas anteriores a ela.
+  requestHash            String?
   occurredAt             DateTime
   createdAt              DateTime      @default(now())
   canceledAt             DateTime?

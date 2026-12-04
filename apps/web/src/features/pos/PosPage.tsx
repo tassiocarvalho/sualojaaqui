@@ -29,13 +29,22 @@ import { useAuth } from '../auth/AuthProvider';
 import { useSupervisorAuthorization } from '../auth/SupervisorAuthProvider';
 import { useBranding } from '../branding/BrandingProvider';
 import { downloadAll } from '../offline/download-all';
-import { customersCache, salesOutbox, type CachedCustomer, type CatalogItem, type PendingSale, type SalePayload } from '../offline/offline-store';
-import { LocalSaveError, useOffline } from '../offline/OfflineProvider';
+import {
+  customersCache,
+  isSaleBeingSent,
+  salesOutbox,
+  waitForSaleIdle,
+  type CachedCustomer,
+  type CatalogItem,
+  type PendingSale,
+  type SalePayload,
+} from '../offline/offline-store';
+import { LocalSaveError, SaleAlreadySubmittedError, useOffline } from '../offline/OfflineProvider';
 import { PendingQueueModal } from '../offline/PendingQueueModal';
 import { usePaymentMethods } from '../payment-methods/api';
 import { usePrinter } from '../printing/usePrinter';
 import { cashKey, invalidateSalesData, readTerminal, saveTerminal, useCurrentCash } from './api';
-import { cartReducer, loadCart, saveCart, type CartState } from './cart';
+import { CART_CHANGED, cartReducer, emptyCart, loadCart, saveCart, updateStoredCart, type CartState } from './cart';
 import { usePendingAttempt } from './cash-movement-attempt';
 import { CashMovementModal, CloseCashModal, OpenCashScreen } from './components/CashModals';
 import { CustomerPickerModal } from './components/CustomerPickerModal';
@@ -151,7 +160,7 @@ export function PosPage() {
   const queryClient = useQueryClient();
   const { user, can, loginWithPin } = useAuth();
   const { branding, logo } = useBranding();
-  const { online, pendingSales, submitSale, refreshCatalog } = useOffline();
+  const { online, pendingSales, queuedSales, submitSale, sync, refreshCatalog } = useOffline();
   const requestAuthorization = useSupervisorAuthorization();
   const printer = usePrinter();
   const { data: paymentMethods = [] } = usePaymentMethods();
@@ -183,35 +192,73 @@ export function PosPage() {
     const timer = setInterval(() => setClock(new Date()), 30_000);
     return () => clearInterval(timer);
   }, []);
+  // O mesmo cupom pode estar aberto em outra aba (e a resposta de um envio pode chegar com esta tela
+  // fechada): o cupom guardado no aparelho é o que vale.
+  useEffect(() => {
+    const key = `pdv:cart:${terminal}`;
+    const refresh = (event: Event) => {
+      if (event instanceof StorageEvent && event.key !== key && event.key !== null) return;
+      dispatch({ type: 'replace', state: loadCart(terminal) });
+    };
+    window.addEventListener('storage', refresh);
+    window.addEventListener(CART_CHANGED, refresh);
+    return () => {
+      window.removeEventListener('storage', refresh);
+      window.removeEventListener(CART_CHANGED, refresh);
+    };
+  }, [terminal]);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
-  // Cupom que voltou para a tela depois de o programa fechar: se a venda já tinha sido finalizada (está
-  // guardada na fila deste aparelho ou já gravada no servidor), ela não pode ser passada de novo.
+  // Cupom que voltou para a tela (programa que fechou, outra aba, saída e volta ao caixa): enquanto não se
+  // sabe se a venda dele já foi finalizada, nada pode ser feito com ele. Se alguém o está enviando agora,
+  // espera terminar; se ele está na fila deste aparelho ou já gravado no servidor, o cupom é liberado.
   const restoredSaleId = useRef(cart.items.length > 0 ? cart.saleId : null);
+  const [checkingRestored, setCheckingRestored] = useState(() => restoredSaleId.current !== null);
   useEffect(() => {
     const saleId = restoredSaleId.current;
     if (!saleId) return;
     let canceled = false;
-    const finished = (title: string, description: string) => {
-      if (canceled) return;
+    const release = (title: string, description: string) => {
       dispatch({ type: 'resetSale', saleId });
+      updateStoredCart(terminal, saleId, () => emptyCart());
       toast.info(title, { description, duration: Infinity });
     };
     void (async () => {
-      const saved = await salesOutbox.get(saleId).catch(() => undefined);
-      if (saved) {
-        return finished(
-          'A venda anterior foi finalizada antes de o sistema fechar',
-          `A venda de ${formatMoney(saved.total)} está guardada neste computador e é conferida com o servidor; o resultado aparece em seguida.`,
-        );
-      }
-      const recorded = await http.get<Sale>(`/sales/${saleId}`).catch(() => null);
-      if (recorded?.id === saleId) {
-        finished(`A venda nº ${recorded.number} já está registrada`, 'Ela foi finalizada antes de o sistema fechar. O cupom foi liberado para a próxima venda.');
+      try {
+        if (await isSaleBeingSent(saleId)) await waitForSaleIdle(saleId);
+        if (canceled || loadCart(terminal).saleId !== saleId) return; // quem enviou já liberou o cupom
+        const saved = await salesOutbox.get(saleId).catch(() => undefined);
+        if (saved) {
+          release(
+            'A venda anterior foi finalizada antes de o sistema fechar',
+            `A venda de ${formatMoney(saved.total)} está guardada neste computador e é conferida com o servidor; o resultado aparece em seguida.`,
+          );
+          void sync();
+          return;
+        }
+        const recorded = await http.get<Sale>(`/sales/${saleId}`).catch(() => null);
+        if (canceled) return;
+        if (recorded?.id === saleId) {
+          release(`A venda nº ${recorded.number} já está registrada`, 'Ela foi finalizada antes de o sistema fechar. O cupom foi liberado para a próxima venda.');
+        } else {
+          // Não está na fila nem no servidor: o envio foi recusado (ou nem começou), e o cupom volta a valer.
+          dispatch({ type: 'unlock' });
+        }
+      } finally {
+        if (!canceled) setCheckingRestored(false);
       }
     })();
     return () => {
       canceled = true;
     };
+    // Só na abertura da tela: o cupom guardado é conferido uma vez.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   // Preços, saldos e clientes frescos no aparelho ao abrir o caixa (base para vender offline).
   const canReadCustomers = can(P.CUSTOMER_READ);
@@ -240,7 +287,10 @@ export function PosPage() {
 
   const selectedIndex = cart.items.findIndex((i) => i.key === cart.selectedKey);
   const selected = selectedIndex >= 0 ? cart.items[selectedIndex] : null;
-  const sessionPendingSales = session ? pendingSales.filter((s) => s.payload.sessionId === session.id).length : 0;
+  // Todas as vendas guardadas no aparelho, inclusive a que acabou de ir para o envio (fora da lista do rodapé).
+  const sessionPendingSales = session ? queuedSales.filter((s) => s.payload.sessionId === session.id).length : 0;
+  /** Cupom entregue ao envio (nesta ou em outra aba) ou em conferência: não muda até a resposta. */
+  const busy = Boolean(cart.sending) || checkingRestored;
   const pendingMovement = usePendingAttempt(session?.id);
 
   const focusSearch = useCallback(() => requestAnimationFrame(() => searchRef.current?.focus()), []);
@@ -248,6 +298,10 @@ export function PosPage() {
     setModal(null);
     focusSearch();
   }, [focusSearch]);
+  // O campo de busca fica travado durante o envio: ao destravar, volta o foco para ele.
+  useEffect(() => {
+    if (!busy) focusSearch();
+  }, [busy, focusSearch]);
 
   // Lista de itens acompanha a seleção (setas ↑ ↓).
   useEffect(() => {
@@ -340,7 +394,7 @@ export function PosPage() {
   };
 
   const finalize = async (payments: PaymentLine[]) => {
-    if (!session || !user) return;
+    if (!session || !user || busy) return;
     const payload: SalePayload = {
       id: cart.saleId,
       sessionId: session.id,
@@ -364,6 +418,14 @@ export function PosPage() {
       total: fromCents(totals.totalCents),
     };
     const headers = cart.authorization ? { 'X-Supervisor-Token': cart.authorization.token } : undefined;
+    const saleId = payload.id;
+    // Entregue ao envio: o cupom trava, nesta e nas outras abas, até a resposta (gravado antes do envio,
+    // para a outra aba já ver a trava).
+    const at = new Date().toISOString();
+    saveCart(terminal, cartReducer(cart, { type: 'lockForSending', at }));
+    dispatch({ type: 'lockForSending', at });
+    /** O cupom guardado deixa de ser o desta venda (ela saiu do balcão): vale mesmo se esta tela já fechou. */
+    const releaseCoupon = () => updateStoredCart(terminal, saleId, () => emptyCart());
     try {
       // Sem resposta em 15 s, a venda fica na fila: o cliente não fica esperando no balcão.
       // Seguro mesmo se o servidor gravou: o id da venda é o mesmo e o reenvio não duplica.
@@ -375,10 +437,24 @@ export function PosPage() {
           });
         }
         completeSale(result.sale, false);
+        if (!mounted.current) toast.success(`Venda nº ${result.sale.number} registrada (${formatMoney(result.sale.total)})`);
       } else {
         completeSale(offlineSale(payload, cart, session, { id: user.id, name: user.name }, paymentMethods), true);
       }
+      releaseCoupon();
     } catch (error) {
+      if (error instanceof SaleAlreadySubmittedError || (error instanceof ApiError && error.code === 'SALE_ID_CONFLICT')) {
+        // Este cupom já virou uma venda (em outra aba, ou antes de o sistema fechar): ele sai da tela.
+        dispatch({ type: 'resetSale', saleId });
+        releaseCoupon();
+        setModal(null);
+        beep('error');
+        toast.warning(error.message, { duration: 15_000 });
+        return;
+      }
+      // Recusado ou não gravado: nada entrou no servidor, e o cupom volta a ser editável para corrigir.
+      dispatch({ type: 'unlock' });
+      updateStoredCart(terminal, saleId, (stored) => ({ ...stored, sending: null }));
       if (error instanceof LocalSaveError) {
         beep('error');
         toast.error(error.message);
@@ -438,34 +514,43 @@ export function PosPage() {
   // ─── Atalhos de teclado ──────────────────────────────────────────────────────
 
   const hasItems = cart.items.length > 0;
+  /** Com o cupom no envio (ou em conferência), nada que mexa nele: nem trocar o operador ou fechar o caixa. */
+  const unlessBusy = (action: () => unknown) => () => {
+    if (!busy) return void action();
+    toast.warning(cart.sending ? 'A venda está sendo enviada: espere a confirmação do servidor.' : 'Conferindo a venda anterior: espere um instante.', {
+      id: 'cupom-travado',
+    });
+  };
   const actions: Record<string, () => void> = {
     F1: focusSearch,
-    F2: () => selected && setModal('quantity'),
-    F3: () => selected && setModal('itemDiscount'),
-    F4: () => hasItems && setModal('orderDiscount'),
-    F5: () => {
+    F2: unlessBusy(() => selected && setModal('quantity')),
+    F3: unlessBusy(() => selected && setModal('itemDiscount')),
+    F4: unlessBusy(() => hasItems && setModal('orderDiscount')),
+    F5: unlessBusy(() => {
       if (!hasItems) return;
       if (totals.error) return void toast.error(totals.error);
       setModal('payment');
-    },
+    }),
     F6: () => setModal('cashMovement'),
     F7: () => setModal('sales'),
     F8: () => hasItems && setModal('quote'),
-    F9: () => {
+    F9: unlessBusy(() => {
       if (hasItems) return void toast.warning('Finalize ou cancele a venda atual antes de trocar de operador');
       setModal('switchOperator');
-    },
-    F10: () => {
+    }),
+    F10: unlessBusy(() => {
       if (hasItems) return void toast.warning('Finalize ou cancele a venda atual antes de fechar o caixa');
       setModal('closeCash');
-    },
+    }),
     F11: () => setModal('more'),
-    Delete: removeSelected,
-    Insert: () => setModal('customer'),
-    Escape: () => hasItems && setModal('cancelSale'),
+    Delete: unlessBusy(removeSelected),
+    Insert: unlessBusy(() => setModal('customer')),
+    Escape: unlessBusy(() => hasItems && setModal('cancelSale')),
   };
   const actionsRef = useRef(actions);
   actionsRef.current = actions;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
   const modalRef = useRef(modal);
   modalRef.current = modal;
 
@@ -488,7 +573,7 @@ export function PosPage() {
           dispatch({ type: 'moveSelection', delta: event.key === 'ArrowDown' ? 1 : -1 });
         }
       } else if ((event.key === '+' || event.key === '-') && target !== searchRef.current) {
-        changeQuantityRef.current(event.key === '+' ? 1 : -1);
+        if (!busyRef.current) changeQuantityRef.current(event.key === '+' ? 1 : -1);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -577,10 +662,17 @@ export function PosPage() {
       <div className="grid min-h-0 flex-1 gap-4 p-4 lg:grid-cols-[minmax(0,1fr)_22rem] xl:grid-cols-[minmax(0,1fr)_25rem]">
         {/* Esquerda: busca + itens */}
         <section className="flex min-h-0 flex-col gap-3">
-          <PosSearch ref={searchRef} scale={printer.settings?.scale} onAdd={addProduct} onNavigate={(delta) => dispatch({ type: 'moveSelection', delta })} onNotFound={(message) => {
+          <PosSearch ref={searchRef} disabled={busy} scale={printer.settings?.scale} onAdd={addProduct} onNavigate={(delta) => dispatch({ type: 'moveSelection', delta })} onNotFound={(message) => {
             beep('error');
             toast.error(message);
           }} />
+          {busy && (
+            <p role="status" className="rounded-lg bg-amber-50 px-3 py-2 text-sm font-medium text-amber-900">
+              {cart.sending
+                ? 'A venda está sendo enviada ao servidor. Espere a confirmação antes de mexer no cupom.'
+                : 'Conferindo a venda anterior com o servidor…'}
+            </p>
+          )}
           <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-slate-200 bg-white shadow-card">
             {hasItems ? (
               <div className="h-full overflow-y-auto">
@@ -655,11 +747,11 @@ export function PosPage() {
                   {formatNumber(selected.quantity)} {UNIT_SHORT[selected.unit]} × {formatMoney(selected.unitPrice)}
                 </p>
                 <div className="mt-2 flex items-center gap-2">
-                  <Button variant="outline" size="sm" onClick={() => changeQuantity(-1)} aria-label="Diminuir quantidade">
+                  <Button variant="outline" size="sm" disabled={busy} onClick={() => changeQuantity(-1)} aria-label="Diminuir quantidade">
                     <Minus className="size-4" />
                   </Button>
                   <span className="min-w-12 text-center font-semibold tabular-nums">{formatNumber(selected.quantity)}</span>
-                  <Button variant="outline" size="sm" onClick={() => changeQuantity(1)} aria-label="Aumentar quantidade">
+                  <Button variant="outline" size="sm" disabled={busy} onClick={() => changeQuantity(1)} aria-label="Aumentar quantidade">
                     <Plus className="size-4" />
                   </Button>
                   <span className="ml-auto text-lg font-semibold tabular-nums">
@@ -713,7 +805,7 @@ export function PosPage() {
             </div>
             <div className="p-3">
               {totals.error && <p className="mb-2 text-xs font-medium text-red-600">{totals.error}</p>}
-              <Button size="lg" className="h-13 w-full text-lg" disabled={!hasItems} onClick={actions.F5}>
+              <Button size="lg" className="h-13 w-full text-lg" disabled={!hasItems || busy} onClick={actions.F5}>
                 Finalizar venda <kbd className="kbd border-white/30 bg-white/15 text-white">F5</kbd>
               </Button>
             </div>

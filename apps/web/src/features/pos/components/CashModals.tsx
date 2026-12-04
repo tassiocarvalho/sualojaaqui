@@ -13,6 +13,7 @@ import { formatDateTime, formatDecimal, formatMoney, parseMoney, uuid } from '@/
 import { CASH_MOVEMENT_LABELS } from '@/lib/labels';
 import type { CashMovement, CashMovementType, CashSession } from '@/lib/types';
 import { useBranding } from '../../branding/BrandingProvider';
+import { salesOutbox } from '../../offline/offline-store';
 import { clearAttempt, confirmsAttempt, loadAttempt, saveAttempt, type CashMovementAttempt } from '../cash-movement-attempt';
 import { MoneyInput } from './MoneyInput';
 
@@ -301,6 +302,9 @@ export function CloseCashModal({
   const [note, setNote] = useState('');
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(false);
+  /** Vendas deste caixa guardadas no aparelho, lidas do próprio aparelho (inclui a que está sendo enviada agora). */
+  const [storedSales, setStoredSales] = useState(0);
+  const waitingSales = Math.max(pendingSales, storedSales);
 
   useEffect(() => {
     if (!open) return;
@@ -309,15 +313,38 @@ export function CloseCashModal({
     setError(undefined);
   }, [open]);
 
+  useEffect(() => {
+    if (!open) return;
+    let canceled = false;
+    const read = () =>
+      void salesOutbox
+        .list()
+        .then((sales) => !canceled && setStoredSales(sales.filter((sale) => sale.payload.sessionId === sessionId).length))
+        .catch(() => undefined);
+    read();
+    const timer = setInterval(read, 3_000);
+    return () => {
+      canceled = true;
+      clearInterval(timer);
+    };
+  }, [open, sessionId]);
+
   const countedValue = parseMoney(counted);
   const difference = session && !Number.isNaN(countedValue) ? Math.round((countedValue - session.summary.expectedCash) * 100) / 100 : null;
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (Number.isNaN(countedValue) || pendingSales > 0 || pendingMovement) return;
+    if (Number.isNaN(countedValue) || waitingSales > 0 || pendingMovement) return;
     setLoading(true);
     setError(undefined);
     try {
+      // Conferência final no próprio aparelho: a venda que acabou de ir para o envio (nesta ou em outra
+      // aba) ainda pode não estar na contagem da tela.
+      const waiting = (await salesOutbox.list()).filter((sale) => sale.payload.sessionId === sessionId).length;
+      if (waiting > 0) {
+        setError(`Há ${waiting} venda(s) deste caixa ainda não enviada(s) ao servidor. Aguarde o envio para fechar.`);
+        return;
+      }
       const closed = await http.post<CashSession>(`/cash/${sessionId}/close`, { countedCash: countedValue, note: note.trim() || undefined });
       onClosed(closed);
     } catch (e) {
@@ -400,9 +427,9 @@ export function CloseCashModal({
                 </Button>
               </div>
             )}
-            {pendingSales > 0 && (
+            {waitingSales > 0 && (
               <p className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">
-                Há {pendingSales} venda(s) feita(s) sem internet ainda não enviada(s). Aguarde o envio para fechar.
+                Há {waitingSales} venda(s) deste caixa ainda não enviada(s) ao servidor. Aguarde o envio para fechar.
               </p>
             )}
             {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
@@ -412,7 +439,7 @@ export function CloseCashModal({
               size="lg"
               className="w-full"
               loading={loading}
-              disabled={Number.isNaN(countedValue) || pendingSales > 0 || Boolean(pendingMovement)}
+              disabled={Number.isNaN(countedValue) || waitingSales > 0 || Boolean(pendingMovement)}
             >
               Fechar caixa e imprimir
             </Button>

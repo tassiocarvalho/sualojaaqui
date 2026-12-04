@@ -15,6 +15,8 @@ export enum ErrorCode {
   CASH_CLOSED = 'CASH_CLOSED',
   /** A venda ou movimentação foi descartada da fila do caixa antes de chegar: o envio atrasado é recusado. */
   DISCARDED = 'DISCARDED',
+  /** O id de uma venda já gravada chegou com outro conteúdo (outra aba, outro cupom): não é reenvio, é outra venda. */
+  SALE_ID_CONFLICT = 'SALE_ID_CONFLICT',
 }
 
 export class AppException extends HttpException {

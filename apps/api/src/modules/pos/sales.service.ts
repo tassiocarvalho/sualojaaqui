@@ -18,6 +18,7 @@ import { type KitPartRef, sameParts } from '../products/domain/kit-composition';
 import { SettingsService } from '../settings/settings.service';
 import { StockService } from '../stock/stock.service';
 import { calculateSale, fromCents, SaleRuleError, settlePayments } from './domain/sale-calculator';
+import { saleFingerprint } from './domain/sale-fingerprint';
 import { AbandonSaleDto, CancelSaleDto, CreateSaleDto, ListSalesQueryDto } from './pos.dto';
 import { ReceivablesService } from './receivables.service';
 import { saleInclude, toSaleView, type SaleView } from './sale.view';
@@ -75,8 +76,9 @@ export class SalesService {
    * no estoque de todos os itens numa única transação. Idempotente pelo id gerado no caixa.
    */
   async create(dto: CreateSaleDto, user: AuthUser, token: string | undefined, ip: string) {
+    const fingerprint = saleFingerprint(dto);
     const existing = await this.findExisting(dto.id);
-    if (existing) return { sale: existing, duplicated: true };
+    if (existing) return this.duplicateOf(existing, fingerprint);
 
     const offline = dto.offline === true;
     // Conciliação: venda da fila recusada antes (ver CreateSaleDto.reconcile). Quem concilia é o gerente
@@ -186,6 +188,7 @@ export class SalesService {
             customerDocument: customer.document,
             removedItems: dto.removedItems?.length ? toJson(dto.removedItems) : undefined,
             offline,
+            requestHash: fingerprint,
             occurredAt: dto.occurredAt,
             items: {
               // createMany: um INSERT para todos os itens (em vez de um por item).
@@ -309,7 +312,7 @@ export class SalesService {
       // A mesma venda chegou duas vezes ao mesmo tempo (reenvio offline): devolve a que foi gravada.
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         const duplicate = await this.findExisting(dto.id);
-        if (duplicate) return { sale: duplicate, duplicated: true };
+        if (duplicate) return this.duplicateOf(duplicate, fingerprint);
       }
       throw error;
     }
@@ -540,6 +543,25 @@ export class SalesService {
   /** Operador sem acesso a relatórios só enxerga as vendas dos caixas abertos (reimpressão do turno). */
   private accessFilter(user: AuthUser): Prisma.SaleWhereInput {
     return hasPermission(user.role, Permission.SALES_READ) ? {} : { session: { status: CashSessionStatus.OPEN } };
+  }
+
+  /**
+   * Venda que já está gravada com este id. Reenvio da mesma venda (mesma impressão digital): devolve a
+   * gravada. Outro conteúdo com o mesmo id é outra venda (cupom aberto em outra aba, guardado de novo):
+   * recusada, para o caixa não tratar como registrada uma venda paga que não entrou. Vendas gravadas
+   * antes da impressão digital (requestHash vazio) aceitam o reenvio como antes.
+   */
+  private async duplicateOf(sale: SaleView, fingerprint: string) {
+    const { requestHash } = await this.prisma.sale.findUniqueOrThrow({ where: { id: sale.id }, select: { requestHash: true } });
+    if (requestHash && requestHash !== fingerprint) {
+      throw new AppException(
+        HttpStatus.CONFLICT,
+        `Este cupom já foi registrado como a venda nº ${sale.number}, com outro conteúdo. Confira essa venda e, se for outra, passe os itens num cupom novo.`,
+        ErrorCode.SALE_ID_CONFLICT,
+        { number: sale.number },
+      );
+    }
+    return { sale, duplicated: true };
   }
 
   private async findExisting(id: string) {

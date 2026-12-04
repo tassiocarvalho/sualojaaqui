@@ -44,6 +44,11 @@ export interface CartState {
   /** Cliente identificado e/ou CPF/CNPJ na nota. */
   customer: { id: string; name: string; document: string | null } | null;
   customerDocument: string | null;
+  /**
+   * Quando o cupom foi entregue ao envio (pagamento confirmado). Até a resposta do servidor, o cupom não
+   * muda: nem nesta aba, nem nas outras, que leem o mesmo cupom guardado no aparelho.
+   */
+  sending: string | null;
 }
 
 export type CartProduct = Pick<CartItem, 'productId' | 'name' | 'sku' | 'barcode' | 'unit' | 'unitPrice' | 'kitComponents'>;
@@ -60,7 +65,13 @@ export type CartAction =
   | { type: 'customer'; customer: CartState['customer']; document: string | null }
   | { type: 'reset' }
   /** Libera o cupom de uma venda já finalizada (só se ele ainda for o dessa venda). */
-  | { type: 'resetSale'; saleId: string };
+  | { type: 'resetSale'; saleId: string }
+  /** Pagamento confirmado: o cupom vai para o envio e trava. */
+  | { type: 'lockForSending'; at: string }
+  /** Envio recusado (nada foi gravado): o cupom volta a ser editável. */
+  | { type: 'unlock' }
+  /** O cupom guardado mudou em outra aba (ou fora desta tela): passa a valer o guardado. */
+  | { type: 'replace'; state: CartState };
 
 export const emptyCart = (): CartState => ({
   saleId: uuid(),
@@ -71,6 +82,7 @@ export const emptyCart = (): CartState => ({
   authorization: null,
   customer: null,
   customerDocument: null,
+  sending: null,
 });
 
 const roundQuantity = (value: number) => Math.round(value * 1000) / 1000;
@@ -78,7 +90,11 @@ const roundQuantity = (value: number) => Math.round(value * 1000) / 1000;
 /** Produto vendido por peso/volume: cada pesagem é uma linha separada. */
 const isWeighed = (unit: Unit) => ['KG', 'G', 'L', 'ML', 'M'].includes(unit);
 
+/** O que muda o conteúdo do cupom: nada disso vale com o cupom no envio. */
+const EDITS = new Set<CartAction['type']>(['add', 'setQuantity', 'remove', 'itemDiscount', 'orderDiscount', 'authorize', 'customer']);
+
 export function cartReducer(state: CartState, action: CartAction): CartState {
+  if (state.sending && EDITS.has(action.type)) return state;
   switch (action.type) {
     case 'add': {
       const { product, quantity, labelPrice } = action;
@@ -149,6 +165,12 @@ export function cartReducer(state: CartState, action: CartAction): CartState {
       return emptyCart();
     case 'resetSale':
       return state.saleId === action.saleId ? emptyCart() : state;
+    case 'lockForSending':
+      return state.items.length > 0 ? { ...state, sending: action.at } : state;
+    case 'unlock':
+      return state.sending ? { ...state, sending: null } : state;
+    case 'replace':
+      return action.state;
   }
 }
 
@@ -165,6 +187,20 @@ export function loadCart(terminal: string): CartState {
     /* carrinho corrompido ou sem armazenamento: começa vazio */
   }
   return emptyCart();
+}
+
+/** Avisa esta aba que o cupom guardado mudou fora da tela do caixa (as outras recebem o evento "storage"). */
+export const CART_CHANGED = 'pdv:cart-changed';
+
+/**
+ * Muda o cupom guardado, se ele ainda for o desta venda. Usado quando a resposta do envio chega depois
+ * de a tela do caixa ter sido fechada ou aberta de novo: o cupom guardado é a fonte da verdade.
+ */
+export function updateStoredCart(terminal: string, saleId: string, change: (cart: CartState) => CartState) {
+  const stored = loadCart(terminal);
+  if (stored.saleId !== saleId) return;
+  saveCart(terminal, change(stored));
+  window.dispatchEvent(new CustomEvent(CART_CHANGED, { detail: terminal }));
 }
 
 export function saveCart(terminal: string, cart: CartState) {
