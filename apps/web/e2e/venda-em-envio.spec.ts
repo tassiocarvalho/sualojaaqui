@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
 import { PRODUCT, USERS } from './global-setup';
 import { closeOpenedContexts, count, newComputer, openPos, productStock, query, scan, storedCart } from './support';
 
@@ -102,32 +103,79 @@ test('duas abas no mesmo cupom: a segunda não finaliza nem altera a venda em en
   expect(await productStock()).toBe(stockBefore - 1);
 });
 
-test('venda em envio, oculta da lista de pendências, segura o fechamento do turno ao voltar ao caixa', async ({ browser }) => {
-  const terminal = 'CX-ENVIO-FECHA';
-  const page = await openPos(await newComputer(browser, { user: USERS.admin, terminal }));
+test('volta ao caixa (sem recarregar) com a venda em envio: o cupom continua travado até a confirmação', async ({ browser }) => {
+  const page = await openPos(await newComputer(browser, { user: USERS.admin, terminal: 'CX-ENVIO-VOLTA' }));
   await scan(page);
   const { saleId } = (await storedCart(page))!;
+  const salesBefore = await count('sales');
   const { isHeld, release } = await holdSale(page);
   await confirmPayment(page);
   await isHeld;
 
-  // Vai ao painel e volta ao caixa (sem recarregar a página) com a resposta ainda pendente.
   await page.keyboard.press('Escape');
   await page.getByRole('link', { name: 'Voltar ao painel' }).click();
   await expect(page).not.toHaveURL(/\/caixa/);
   await page.goBack();
-  await expect(page.getByLabel('Código ou nome do produto')).toBeVisible();
+  await expect(page.getByText(/venda está sendo enviada/i).first()).toBeVisible();
+  await page.keyboard.press('F10');
+  await expect(page.getByRole('dialog', { name: 'Fechar caixa' })).toHaveCount(0);
+  expect((await storedCart(page))?.saleId).toBe(saleId);
+
+  release();
+  await expect(page.getByText('Caixa livre')).toBeVisible();
+  expect(await recorded(saleId)).toEqual({ total: PRODUCT.price, items: 1, quantity: 1 });
+  expect(await count('sales')).toBe(salesBefore + 1);
+});
+
+test('venda em envio, oculta da lista de pendências, segura o fechamento do turno', async ({ browser }) => {
+  const terminal = 'CX-ENVIO-FECHA';
+  const page = await openPos(await newComputer(browser, { user: USERS.admin, terminal }));
+  const [{ id: sessionId }] = await query<{ id: string }>(`SELECT id FROM cash_sessions WHERE terminal = $1 AND status = 'OPEN'`, [terminal]);
+  const [{ id: productId }] = await query<{ id: string }>('SELECT id FROM products WHERE barcode = $1', [PRODUCT.barcode]);
+  const [{ id: methodId }] = await query<{ id: string }>(`SELECT id FROM payment_methods WHERE code = 'CASH'`);
+  const [{ id: operatorId }] = await query<{ id: string }>('SELECT id FROM users WHERE username = $1', [USERS.admin.username]);
+  const saleId = randomUUID();
+  const { isHeld, release } = await holdSale(page);
+
+  // Venda recém-entregue ao envio (gravada no aparelho, sem resposta ainda): fica fora da lista de pendências.
+  const occurredAt = new Date().toISOString();
+  await page.evaluate(
+    (sale) =>
+      new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open('pdv-sales-outbox');
+        open.onupgradeneeded = () => open.result.createObjectStore('sales');
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const tx = open.result.transaction('sales', 'readwrite');
+          tx.objectStore('sales').put(sale, sale.id);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        };
+      }),
+    {
+      id: saleId,
+      operatorId,
+      total: PRODUCT.price,
+      state: 'sending',
+      attemptedAt: occurredAt,
+      payload: { id: saleId, sessionId, occurredAt, items: [{ productId, quantity: 1, unitPrice: PRODUCT.price }], payments: [{ methodId, amount: PRODUCT.price }] },
+    },
+  );
+  await expect(page.getByRole('button', { name: /aguardando envio/i })).toHaveCount(0);
 
   await page.keyboard.press('F10');
   const closing = page.getByRole('dialog', { name: 'Fechar caixa' });
-  await expect(closing).toBeVisible();
+  await closing.getByLabel('Dinheiro contado na gaveta').fill('55,49');
   await expect(closing.getByText(/ainda não enviada/i)).toBeVisible();
   await expect(closing.getByRole('button', { name: /fechar caixa/i })).toBeDisabled();
   await page.keyboard.press('Escape');
 
+  // A fila envia a venda; ela entra no turno, que continua aberto.
+  await page.reload();
+  await isHeld;
   release();
   await expect.poll(() => recorded(saleId)).toEqual({ total: PRODUCT.price, items: 1, quantity: 1 });
-  const [session] = await query<{ id: string; status: string }>('SELECT s.id, s.status FROM cash_sessions s JOIN sales v ON v."sessionId" = s.id WHERE v.id = $1', [saleId]);
+  const [session] = await query<{ status: string }>('SELECT status FROM cash_sessions WHERE id = $1', [sessionId]);
   expect(session.status).toBe('OPEN');
 });
 
