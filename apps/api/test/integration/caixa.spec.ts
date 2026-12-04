@@ -94,6 +94,22 @@ describe('turno de caixa', () => {
     expect(await stockOf(rice.id)).toBe(8);
   });
 
+  it('o id de uma venda gravada não serve para outra venda (outro cupom, outra aba): recusado sem mexer na gravada', async () => {
+    // Mesmo id com outros itens e pagamentos: a resposta "já registrada" esconderia uma venda paga que não entrou.
+    const reused = await cashier.post('/sales', {
+      ...firstSale,
+      items: [{ productId: rice.id, quantity: 1, unitPrice: 25.9 }],
+      payments: [{ methodId: pix.id, amount: 25.9 }],
+    });
+    expect(reused.status).toBe(409);
+    expect(reused.body.code).toBe('SALE_ID_CONFLICT');
+    // O reenvio da mesma venda (fila offline, programa que fechou no meio) continua devolvendo a gravada.
+    const resent = await cashier.post('/sales', { ...firstSale, offline: true });
+    expect(resent.body).toMatchObject({ duplicated: true, sale: { id: firstSaleId } });
+    expect(await ctx.prisma.sale.count()).toBe(1);
+    expect(await stockOf(rice.id)).toBe(8);
+  });
+
   it('online, recusa preço diferente do cadastro', async () => {
     const response = await cashier.post('/sales', sale([{ productId: rice.id, quantity: 1, unitPrice: 1 }], [{ methodId: pix.id, amount: 1 }]));
     expect(response.status).toBe(409);
