@@ -207,3 +207,27 @@ test('caixa aberto de novo enquanto confere a venda anterior: nada pode ser fina
   expect(await count('sales')).toBe(salesBefore);
   expect(await recorded(cart!.saleId)).toEqual({ total: PRODUCT.price, items: 1, quantity: 1 });
 });
+
+test('conferência sem resposta do servidor com o cupom já em envio: libera o cupom em vez de deixar finalizar de novo', async ({ browser }) => {
+  const terminal = 'CX-ENVIO-SEMRESPOSTA';
+  const page = await openPos(await newComputer(browser, { terminal }));
+  await scan(page);
+  const cart = await storedCart(page);
+  await confirmPayment(page);
+  await expect(page.getByText('Caixa livre')).toBeVisible();
+  const salesBefore = await count('sales');
+
+  // O programa fechou depois da gravação e antes de liberar o cupom (que estava em envio); ao abrir de
+  // novo, o servidor não responde à conferência.
+  await page.evaluate(
+    ([key, saved]) => localStorage.setItem(key as string, JSON.stringify({ ...(saved as object), sending: new Date().toISOString() })),
+    [`pdv:cart:${terminal}`, cart],
+  );
+  await page.route(`**/api/sales/${cart!.saleId}`, (route) => route.fulfill({ status: 503, json: { message: 'Fora do ar' } }));
+  await page.reload();
+  await expect(page.getByText(/não foi possível conferir a venda anterior/i).first()).toBeVisible();
+  await expect(page.getByText('Caixa livre')).toBeVisible();
+  await page.keyboard.press('F5');
+  await expect(page.getByRole('dialog', { name: 'Pagamento' })).toHaveCount(0);
+  expect(await count('sales')).toBe(salesBefore);
+});

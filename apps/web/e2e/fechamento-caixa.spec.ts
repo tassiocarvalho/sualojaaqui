@@ -89,3 +89,30 @@ test('suprimento que não chegou ao servidor e não aconteceu: o descarte libera
   expect(Number(closed.difference)).toBe(0);
   expect(await count('cash_movements', '"sessionId" = $1', [closed.id])).toBe(0);
 });
+
+test('duas abas no mesmo caixa: o lançamento sem confirmação de uma aparece na outra e não é trocado por um novo', async ({ browser }) => {
+  const terminal = 'CX-FECHA-ABAS';
+  const first = await openPos(await newComputer(browser, { user: USERS.admin, terminal }));
+  const second = await openPos(await first.context().newPage());
+  // A segunda aba já está com o diálogo aberto, preenchendo outro lançamento.
+  await second.keyboard.press('F6');
+  const secondDialog = second.getByRole('dialog', { name: 'Sangria / suprimento' });
+  await secondDialog.getByLabel('Valor').fill('9,00');
+
+  // Na primeira, um suprimento de R$ 5,00 fica sem confirmação (o servidor gravou, a resposta se perdeu).
+  await first.route('**/api/cash/*/movements', async (route) => {
+    await route.fetch();
+    await route.abort('failed');
+  });
+  await registerMovement(first, 'SUPPLY', '5,00', 'Troco do banco');
+  await expect(first.getByRole('dialog', { name: 'Sangria / suprimento' }).getByText(/sem confirmação do servidor/i)).toBeVisible();
+
+  // A segunda aba passa a mostrar esse lançamento e resolve por ele, sem lançar outro.
+  await expect(secondDialog.getByText(/suprimento de R\$\s?5,00 sem confirmação/i)).toBeVisible();
+  await secondDialog.getByRole('button', { name: 'Enviar de novo' }).click();
+  await expect(second.getByText(/suprimento de R\$\s?5,00 já estava registrado/i)).toBeVisible();
+
+  const [session] = await query<{ id: string }>(`SELECT id FROM cash_sessions WHERE terminal = $1 AND status = 'OPEN'`, [terminal]);
+  expect(await count('cash_movements', '"sessionId" = $1', [session.id])).toBe(1);
+  expect(await second.evaluate((id) => localStorage.getItem(`pdv:cash-movement:${id}`), session.id)).toBeNull();
+});
