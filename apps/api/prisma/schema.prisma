@@ -49,6 +49,8 @@ model User {
   cashSessionsClosed CashSession[]  @relation("CashSessionClosedBy")
   cashMovements      CashMovement[] @relation("CashMovementUser")
   cashMovementsAuth  CashMovement[] @relation("CashMovementAuthorizer")
+  cashTransfers      CashTransfer[] @relation("CashTransferUser")
+  cashTransfersAuth  CashTransfer[] @relation("CashTransferAuthorizer")
   sales              Sale[]         @relation("SaleOperator")
   salesAuthorized    Sale[]         @relation("SaleAuthorizer")
   salesCanceled      Sale[]         @relation("SaleCanceledBy")
@@ -269,6 +271,10 @@ model CashSession {
   /// Nome do terminal (ex.: "Caixa 01"). Só pode haver um turno aberto por terminal.
   terminal       String
   status         CashSessionStatus @default(OPEN)
+  /// Aparelho responsável pelo turno (identificação gerada e guardada nele): só ele lança sangria e
+  /// suprimento e fecha o caixa, porque o que ficou sem confirmação do servidor só ele sabe. Muda por
+  /// transferência (supervisor e gaveta contada). Vazio: turno aberto antes desta regra.
+  deviceId       String?           @db.Uuid
   openingAmount  Decimal           @db.Decimal(12, 2)
   openedById     String            @db.Uuid
   openedBy       User              @relation("CashSessionOpenedBy", fields: [openedById], references: [id], onDelete: Restrict)
@@ -284,6 +290,7 @@ model CashSession {
   closingNote    String?
 
   movements CashMovement[]
+  transfers CashTransfer[]
   sales     Sale[]
   returns   SaleReturn[]
   receipts  CustomerReceipt[]
@@ -291,6 +298,31 @@ model CashSession {
   @@index([terminal, status])
   @@index([openedAt])
   @@map("cash_sessions")
+}
+
+/// Turno passado para outro aparelho (o anterior travou, quebrou ou ficou sem rede), com a gaveta contada
+/// e a autorização de um supervisor. O id é gerado no aparelho: o reenvio devolve a transferência gravada.
+model CashTransfer {
+  id             String      @id @db.Uuid
+  sessionId      String      @db.Uuid
+  session        CashSession @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+  /// Aparelho que estava com o turno (vazio: turno aberto antes da regra de aparelho).
+  fromDeviceId   String?     @db.Uuid
+  toDeviceId     String      @db.Uuid
+  /// Dinheiro esperado na gaveta na hora da transferência, o contado e a diferença (contado − esperado).
+  expectedCash   Decimal     @db.Decimal(12, 2)
+  countedCash    Decimal     @db.Decimal(12, 2)
+  difference     Decimal     @db.Decimal(12, 2)
+  note           String?
+  userId         String      @db.Uuid
+  user           User        @relation("CashTransferUser", fields: [userId], references: [id], onDelete: Restrict)
+  /// Supervisor que autorizou (vazio: quem transferiu tinha a permissão).
+  authorizedById String?     @db.Uuid
+  authorizedBy   User?       @relation("CashTransferAuthorizer", fields: [authorizedById], references: [id], onDelete: Restrict)
+  createdAt      DateTime    @default(now())
+
+  @@index([sessionId])
+  @@map("cash_transfers")
 }
 
 enum CashMovementType {

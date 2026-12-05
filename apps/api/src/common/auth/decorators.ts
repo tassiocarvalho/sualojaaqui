@@ -28,3 +28,15 @@ export const CurrentUser = createParamDecorator(
 export const ClientIp = createParamDecorator(
   (_data: unknown, ctx: ExecutionContext) => ctx.switchToHttp().getRequest<AuthenticatedRequest>().ip,
 );
+
+const DEVICE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Aparelho de onde o pedido saiu: identificação gerada e guardada no próprio aparelho (cabeçalho
+ * X-Device-Id). Ausente ou inválida: undefined (caixa de versão anterior).
+ */
+export const DeviceId = createParamDecorator((_data: unknown, ctx: ExecutionContext): string | undefined => {
+  const header = ctx.switchToHttp().getRequest<AuthenticatedRequest>().headers['x-device-id'];
+  const value = (Array.isArray(header) ? header[0] : header)?.trim();
+  return value && DEVICE_ID.test(value) ? value.toLowerCase() : undefined;
+});

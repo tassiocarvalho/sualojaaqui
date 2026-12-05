@@ -49,11 +49,22 @@ export async function lockProduct(tx: Tx, productId: string) {
  *    o dinheiro da gaveta e não podem ser intercaladas com nada do mesmo caixa.
  */
 export async function lockCashSession(tx: Tx, sessionId: string, mode: 'share' | 'exclusive'): Promise<string | null> {
+  return (await lockCashSessionRow(tx, sessionId, mode))?.status ?? null;
+}
+
+/**
+ * Trava o caixa como lockCashSession e devolve também o aparelho responsável pelo turno (null: turno
+ * aberto antes da regra de aparelho). Conferido com o caixa travado, uma transferência do turno não
+ * passa no meio de uma sangria, suprimento ou fechamento.
+ */
+export async function lockCashSessionRow(tx: Tx, sessionId: string, mode: 'share' | 'exclusive'): Promise<{ status: string; deviceId: string | null } | null> {
   const rows =
     mode === 'exclusive'
-      ? await tx.$queryRaw<{ status: string }[]>`SELECT status::text AS status FROM cash_sessions WHERE id = ${sessionId}::uuid FOR NO KEY UPDATE`
-      : await tx.$queryRaw<{ status: string }[]>`SELECT status::text AS status FROM cash_sessions WHERE id = ${sessionId}::uuid FOR SHARE`;
-  return rows[0]?.status ?? null;
+      ? await tx.$queryRaw<{ status: string; deviceId: string | null }[]>`
+          SELECT status::text AS status, "deviceId"::text AS "deviceId" FROM cash_sessions WHERE id = ${sessionId}::uuid FOR NO KEY UPDATE`
+      : await tx.$queryRaw<{ status: string; deviceId: string | null }[]>`
+          SELECT status::text AS status, "deviceId"::text AS "deviceId" FROM cash_sessions WHERE id = ${sessionId}::uuid FOR SHARE`;
+  return rows[0] ?? null;
 }
 
 /**

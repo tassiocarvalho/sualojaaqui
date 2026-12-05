@@ -20,6 +20,7 @@ const PERMISSION_LABELS: Record<string, string> = {
   'pos:discount': 'Desconto acima do limite',
   'pos:cancel': 'Cancelamento de venda',
   'cash:movement': 'Sangria / suprimento',
+  'cash:transfer': 'Transferir o turno para este aparelho',
   'pos:return': 'Troca / devolução',
   'pos:credit': 'Fiado fora da regra (limite ou atraso)',
   'sale:reconcile': 'Registrar venda recusada pelo servidor',

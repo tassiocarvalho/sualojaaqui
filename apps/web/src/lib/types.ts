@@ -389,10 +389,29 @@ export interface CashMovement {
   createdAt: string;
 }
 
+/** Turno passado de um aparelho para outro, com a gaveta contada na hora. */
+export interface CashTransfer {
+  id: string;
+  expectedCash: number;
+  countedCash: number;
+  /** Contado − esperado na hora da transferência. */
+  difference: number;
+  note: string | null;
+  user: { id: string; name: string };
+  authorizedBy: { id: string; name: string } | null;
+  createdAt: string;
+}
+
 export interface CashSession {
   id: string;
   terminal: string;
   status: 'OPEN' | 'CLOSED';
+  /**
+   * O turno visto por este aparelho: com ele, com outro (só aquele lança sangria e suprimento e fecha) ou
+   * sem aparelho (aberto antes desta regra: o primeiro que mexer na gaveta fica com ele).
+   */
+  device: 'this' | 'other' | 'unassigned';
+  transfers: CashTransfer[];
   openingAmount: number;
   openedAt: string;
   openedBy: { id: string; name: string };

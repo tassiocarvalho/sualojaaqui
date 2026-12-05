@@ -1,7 +1,7 @@
 import { Body, Controller, Get, Headers, HttpCode, Module, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { AuthUser } from '../../common/auth/auth-user';
-import { ClientIp, CurrentUser, RequirePermissions } from '../../common/auth/decorators';
+import { ClientIp, CurrentUser, DeviceId, RequirePermissions } from '../../common/auth/decorators';
 import { Permission } from '../../common/auth/permissions';
 import { StockModule } from '../stock/stock.module';
 import { CashService } from './cash.service';
@@ -17,6 +17,7 @@ import {
   OpenCashDto,
   SalesReportQueryDto,
   TerminalQueryDto,
+  TransferCashDto,
 } from './pos.dto';
 import { ReceivablesController, ReturnsController, StoreCreditsController } from './post-sale.controller';
 import { ReceivablesService } from './receivables.service';
@@ -43,20 +44,24 @@ class PosController {
   }
 }
 
+/**
+ * Turno do caixa. Cada aparelho manda a própria identificação (X-Device-Id): o turno fica com o aparelho
+ * que o abriu, e só ele lança sangria e suprimento e fecha (ver CashService.close e transfer).
+ */
 @Controller('cash')
 class CashController {
   constructor(private readonly cash: CashService) {}
 
   @Get('current')
   @RequirePermissions(Permission.POS_SELL)
-  current(@Query() { terminal }: TerminalQueryDto) {
-    return this.cash.current(terminal);
+  current(@Query() { terminal }: TerminalQueryDto, @DeviceId() deviceId: string | undefined) {
+    return this.cash.current(terminal, deviceId);
   }
 
   @Post('open')
   @RequirePermissions(Permission.POS_SELL)
-  open(@Body() dto: OpenCashDto, @CurrentUser() user: AuthUser, @ClientIp() ip: string) {
-    return this.cash.open(dto, user, ip);
+  open(@Body() dto: OpenCashDto, @CurrentUser() user: AuthUser, @ClientIp() ip: string, @DeviceId() deviceId: string | undefined) {
+    return this.cash.open(dto, user, ip, deviceId);
   }
 
   @Post(':id/movements')
@@ -67,8 +72,9 @@ class CashController {
     @CurrentUser() user: AuthUser,
     @Headers(SUPERVISOR_HEADER) token: string | undefined,
     @ClientIp() ip: string,
+    @DeviceId() deviceId: string | undefined,
   ) {
-    return this.cash.addMovement(id, dto, user, token, ip);
+    return this.cash.addMovement(id, dto, user, token, ip, deviceId);
   }
 
   /**
@@ -90,8 +96,24 @@ class CashController {
     @Body() dto: CloseCashDto,
     @CurrentUser() user: AuthUser,
     @ClientIp() ip: string,
+    @DeviceId() deviceId: string | undefined,
   ) {
-    return this.cash.close(id, dto, user, ip);
+    return this.cash.close(id, dto, user, ip, deviceId);
+  }
+
+  /** Passa o turno para este aparelho, com a gaveta contada e a autorização de um supervisor. */
+  @Post(':id/transfer')
+  @HttpCode(200)
+  @RequirePermissions(Permission.POS_SELL)
+  transfer(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: TransferCashDto,
+    @CurrentUser() user: AuthUser,
+    @Headers(SUPERVISOR_HEADER) token: string | undefined,
+    @ClientIp() ip: string,
+    @DeviceId() deviceId: string | undefined,
+  ) {
+    return this.cash.transfer(id, dto, user, token, ip, deviceId);
   }
 
   @Get('sessions')
@@ -102,8 +124,8 @@ class CashController {
 
   @Get('sessions/:id')
   @RequirePermissions(Permission.POS_SELL)
-  report(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser) {
-    return this.cash.report(id, user);
+  report(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser, @DeviceId() deviceId: string | undefined) {
+    return this.cash.report(id, user, deviceId);
   }
 }
 

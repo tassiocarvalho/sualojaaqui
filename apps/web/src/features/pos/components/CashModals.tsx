@@ -11,7 +11,7 @@ import { ApiError, errorMessage, http, isCanceled, NetworkError, outcomeUnknown 
 import { cn } from '@/lib/cn';
 import { formatDateTime, formatDecimal, formatMoney, parseMoney, uuid } from '@/lib/format';
 import { CASH_MOVEMENT_LABELS } from '@/lib/labels';
-import type { CashMovement, CashMovementType, CashSession } from '@/lib/types';
+import type { CashMovement, CashMovementType, CashSession, CashTransfer } from '@/lib/types';
 import { useBranding } from '../../branding/BrandingProvider';
 import { salesOutbox } from '../../offline/offline-store';
 import {
@@ -102,22 +102,55 @@ export function OpenCashScreen({
 /** Lançamento devolvido pela API. duplicated: já estava gravado (reenvio), nada foi lançado agora. */
 export type CashMovementResult = CashMovement & { terminal: string; duplicated?: boolean };
 
+/** Transferência devolvida pela API. duplicated: já estava gravada (reenvio). */
+export type CashTransferResult = CashTransfer & { sessionId: string; terminal: string; duplicated: boolean };
+
+/**
+ * O turno está com outro aparelho: sangria, suprimento e fechamento são feitos nele (o que ficou sem
+ * confirmação do servidor só ele sabe). Aqui, só depois de transferir o turno para este aparelho.
+ */
+function OtherDeviceNotice({ action, onTransfer }: { action: string; onTransfer: () => void }) {
+  return (
+    <div role="alert" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">
+      <p className="font-medium">Este turno está com outro aparelho</p>
+      <p className="mt-0.5">
+        {action} é feito no aparelho que está com o turno: lá pode haver lançamento ainda sem confirmação do servidor. Para fazer aqui,
+        transfira o turno para este aparelho, com um supervisor e a gaveta contada.
+      </p>
+      <Button type="button" size="sm" variant="outline" className="mt-2" onClick={onTransfer}>
+        Transferir para este aparelho
+      </Button>
+    </div>
+  );
+}
+
+const DEVICE_CHANGED_MESSAGE =
+  'Este turno passou para outro aparelho e o lançamento não entrou nele. Se o dinheiro já mudou de mãos, avise o gerente: a contagem da transferência mostra a diferença.';
+
 /**
  * Sangria (retirada) ou suprimento (entrada) de dinheiro, com justificativa obrigatória (F6).
  * O lançamento é guardado no aparelho antes do envio, com um id próprio. Se a resposta se perder, ele
  * fica travado na tela até o servidor dizer o que aconteceu: reenviar (o servidor devolve o que já
  * gravou, sem lançar de novo) ou desistir (o servidor confere se ele entrou e, se não, passa a recusá-lo).
+ * Lançamento novo só no aparelho com o turno; o pendente pode ser reenviado de qualquer jeito (se já
+ * entrou, o servidor devolve; se não, recusa, porque o turno passou para outro aparelho).
  */
 export function CashMovementModal({
   open,
   session,
   onClose,
   onDone,
+  onTransfer,
+  onDeviceChanged,
 }: {
   open: boolean;
   session: CashSession;
   onClose: () => void;
   onDone: (movement: CashMovementResult) => void;
+  /** Abre a transferência do turno para este aparelho. */
+  onTransfer: () => void;
+  /** O servidor disse que o turno está com outro aparelho: a tela atualiza o turno. */
+  onDeviceChanged: () => void;
 }) {
   const [type, setType] = useState<CashMovementType>('WITHDRAWAL');
   const [amount, setAmount] = useState('');
@@ -130,6 +163,8 @@ export function CashMovementModal({
   const value = parseMoney(amount);
   const valid = value > 0 && reason.trim().length >= 3;
   const pendingLabel = pending ? CASH_MOVEMENT_LABELS[pending.type] : '';
+  /** Turno com outro aparelho e nada pendente aqui: não há o que lançar neste aparelho. */
+  const blocked = session.device === 'other' && !pending;
 
   const showPending = (saved: CashMovementAttempt | null) => {
     setPending(saved);
@@ -183,6 +218,12 @@ export function CashMovementModal({
         clearAttempt(session.id, attempt.id);
         setPending(null);
         setError('Este caixa já foi fechado e o lançamento não entrou nele. Se o dinheiro mudou de mãos, a diferença aparece no fechamento: avise o gerente.');
+      } else if (e instanceof ApiError && e.code === 'CASH_OTHER_DEVICE') {
+        // O turno passou para outro aparelho sem este lançamento: daqui ele não entra mais.
+        clearAttempt(session.id, attempt.id);
+        setPending(null);
+        setError(DEVICE_CHANGED_MESSAGE);
+        onDeviceChanged();
       } else {
         // Recusado (ou a autorização foi cancelada): nada foi gravado, e o formulário volta a ficar livre.
         clearAttempt(session.id, attempt.id);
@@ -221,7 +262,7 @@ export function CashMovementModal({
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (pending) return void send(pending);
-    if (!valid) return;
+    if (!valid || blocked) return;
     void send({ id: uuid(), type, amount: value, reason: reason.trim() });
   };
 
@@ -229,6 +270,7 @@ export function CashMovementModal({
     <>
       <Modal open={open} onClose={onClose} title="Sangria / suprimento" size="sm">
         <form onSubmit={submit} className="space-y-4">
+          {blocked && <OtherDeviceNotice action="A sangria ou o suprimento" onTransfer={onTransfer} />}
           {pending && !loading && (
             <div role="status" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">
               <p className="font-medium">
@@ -275,7 +317,7 @@ export function CashMovementModal({
             {(id) => <Textarea id={id} maxLength={200} value={reason} readOnly={Boolean(pending)} onChange={(e) => setReason(e.target.value)} />}
           </Field>
           {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
-          <Button type="submit" size="lg" className="w-full" loading={loading} disabled={!pending && !valid}>
+          <Button type="submit" size="lg" className="w-full" loading={loading} disabled={!pending && (!valid || blocked)}>
             {pending ? 'Enviar de novo' : `Registrar ${CASH_MOVEMENT_LABELS[type].toLowerCase()}`}
           </Button>
           {pending && (
@@ -297,13 +339,17 @@ export function CashMovementModal({
   );
 }
 
-/** Fechamento do caixa (F10): confere o resumo, informa o dinheiro contado e vê a diferença. */
+/**
+ * Fechamento do caixa (F10): confere o resumo, informa o dinheiro contado e vê a diferença. Só no aparelho
+ * com o turno (o servidor também confere); em outro, depois de transferir o turno para ele.
+ */
 export function CloseCashModal({
   open,
   sessionId,
   pendingSales,
   pendingMovement,
   onResolveMovement,
+  onTransfer,
   onClose,
   onClosed,
 }: {
@@ -313,6 +359,8 @@ export function CloseCashModal({
   /** Sangria ou suprimento sem confirmação do servidor: o turno só fecha depois de resolvido. */
   pendingMovement: CashMovementAttempt | null;
   onResolveMovement: () => void;
+  /** Abre a transferência do turno para este aparelho. */
+  onTransfer: () => void;
   onClose: () => void;
   onClosed: (session: CashSession) => void;
 }) {
@@ -355,10 +403,11 @@ export function CloseCashModal({
 
   const countedValue = parseMoney(counted);
   const difference = session && !Number.isNaN(countedValue) ? Math.round((countedValue - session.summary.expectedCash) * 100) / 100 : null;
+  const otherDevice = session?.device === 'other';
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (Number.isNaN(countedValue) || waitingSales > 0 || pendingMovement) return;
+    if (Number.isNaN(countedValue) || waitingSales > 0 || pendingMovement || otherDevice) return;
     setLoading(true);
     setError(undefined);
     try {
@@ -372,7 +421,9 @@ export function CloseCashModal({
       const closed = await http.post<CashSession>(`/cash/${sessionId}/close`, { countedCash: countedValue, note: note.trim() || undefined });
       onClosed(closed);
     } catch (e) {
-      setError(errorMessage(e));
+      // O turno passou para outro aparelho depois que esta tela abriu: o resumo novo mostra isso.
+      if (e instanceof ApiError && e.code === 'CASH_OTHER_DEVICE') void refetch();
+      else setError(errorMessage(e));
     } finally {
       setLoading(false);
     }
@@ -416,6 +467,13 @@ export function CloseCashModal({
             {session.summary.cashReceipts > 0 && <Line label="Fiado recebido em dinheiro" value={formatMoney(session.summary.cashReceipts)} />}
             {session.summary.cashRefunds > 0 && <Line label="Devolvido em dinheiro" value={`−${formatMoney(session.summary.cashRefunds)}`} />}
             <Line label="Dinheiro esperado na gaveta" value={formatMoney(session.summary.expectedCash)} strong />
+            {session.transfers.map((transfer) => (
+              <Line
+                key={transfer.id}
+                label={`Turno transferido em ${formatDateTime(transfer.createdAt)}`}
+                value={transfer.difference === 0 ? 'gaveta conferia' : `${transfer.difference > 0 ? 'sobra' : 'falta'} de ${formatMoney(Math.abs(transfer.difference))}`}
+              />
+            ))}
           </div>
           <div className="space-y-4">
             <div>
@@ -438,6 +496,7 @@ export function CloseCashModal({
             <Field label="Observação (opcional)">
               {(id) => <Textarea id={id} maxLength={300} value={note} onChange={(e) => setNote(e.target.value)} />}
             </Field>
+            {otherDevice && <OtherDeviceNotice action="O fechamento" onTransfer={onTransfer} />}
             {pendingMovement && (
               <div role="alert" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">
                 <p className="font-medium">
@@ -463,11 +522,132 @@ export function CloseCashModal({
               size="lg"
               className="w-full"
               loading={loading}
-              disabled={Number.isNaN(countedValue) || waitingSales > 0 || Boolean(pendingMovement)}
+              disabled={Number.isNaN(countedValue) || waitingSales > 0 || Boolean(pendingMovement) || otherDevice}
             >
               Fechar caixa e imprimir
             </Button>
           </div>
+        </form>
+      )}
+    </Modal>
+  );
+}
+
+/**
+ * Transfere o turno para este aparelho (o anterior travou, quebrou ou ficou sem rede): a gaveta é contada
+ * agora e um supervisor autoriza (o pedido de PIN abre sozinho para quem não tem a permissão). A diferença
+ * entre o contado e o esperado fica registrada. Daí em diante só este aparelho lança sangria e suprimento
+ * e fecha; o que o anterior ainda tiver sem confirmação é recusado, e nada entra duas vezes na gaveta.
+ */
+export function TransferCashModal({
+  open,
+  sessionId,
+  onClose,
+  onDone,
+}: {
+  open: boolean;
+  sessionId: string;
+  onClose: () => void;
+  onDone: (transfer: CashTransferResult) => void;
+}) {
+  const { data: session, isLoading, isError, refetch } = useQuery({
+    queryKey: ['cash', 'report', sessionId, 'transfer'],
+    queryFn: () => http.get<CashSession>(`/cash/sessions/${sessionId}`),
+    enabled: open,
+    staleTime: 0,
+  });
+  const [counted, setCounted] = useState('');
+  const [note, setNote] = useState('');
+  const [error, setError] = useState<string>();
+  const [loading, setLoading] = useState(false);
+  /** O mesmo id em todas as tentativas desta contagem: o reenvio (resposta perdida) não transfere duas vezes. */
+  const [transferId, setTransferId] = useState(uuid);
+
+  useEffect(() => {
+    if (!open) return;
+    setCounted('');
+    setNote('');
+    setError(undefined);
+    setTransferId(uuid());
+  }, [open]);
+
+  const countedValue = parseMoney(counted);
+  const valid = counted.trim() !== '' && !Number.isNaN(countedValue) && countedValue >= 0;
+  const difference = session && valid ? Math.round((countedValue - session.summary.expectedCash) * 100) / 100 : null;
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!session || !valid) return;
+    setLoading(true);
+    setError(undefined);
+    try {
+      const transfer = await http.post<CashTransferResult>(`/cash/${sessionId}/transfer`, {
+        id: transferId,
+        countedCash: countedValue,
+        expectedCash: session.summary.expectedCash,
+        note: note.trim() || undefined,
+      });
+      if (transfer?.id !== transferId) throw new NetworkError('O servidor respondeu sem confirmar a transferência');
+      onDone(transfer);
+    } catch (e) {
+      if (e instanceof ApiError && e.code === 'CASH_CHANGED') {
+        // Entrou um lançamento enquanto a gaveta era contada: o resumo é atualizado e ela é contada de novo.
+        setTransferId(uuid());
+        setCounted('');
+        void refetch();
+        setError(e.message);
+      } else if (!isCanceled(e)) {
+        setError(errorMessage(e));
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <Modal open={open} onClose={onClose} title="Transferir o turno para este aparelho" size="sm">
+      {isLoading ? (
+        <LoadingState />
+      ) : isError || !session ? (
+        <ErrorState message="Não foi possível carregar o turno (é preciso estar online)" onRetry={refetch} />
+      ) : (
+        <form onSubmit={submit} className="space-y-4">
+          <p className="text-sm text-slate-600">
+            Use quando o aparelho com o turno de <strong>{session.terminal}</strong> travou, quebrou ou ficou sem rede. Conte o dinheiro da
+            gaveta agora: a diferença fica registrada, e um supervisor autoriza. Depois disso, o outro aparelho não lança mais nada neste turno.
+          </p>
+          <div className="flex items-baseline justify-between rounded-lg bg-slate-50 px-3 py-2 text-sm">
+            <span className="text-slate-600">Dinheiro esperado na gaveta</span>
+            <span className="text-lg font-semibold text-slate-900 tabular-nums">{formatMoney(session.summary.expectedCash)}</span>
+          </div>
+          <div>
+            <label htmlFor="transfer-counted" className="mb-1.5 block text-sm font-medium text-slate-700">
+              Dinheiro contado na gaveta
+            </label>
+            <MoneyInput id="transfer-counted" autoFocus value={counted} onChange={(e) => setCounted(e.target.value)} />
+          </div>
+          {difference !== null && (
+            <p
+              role="status"
+              className={cn(
+                'rounded-lg px-3 py-2 text-center text-sm font-semibold',
+                difference === 0 ? 'bg-emerald-50 text-emerald-700' : difference < 0 ? 'bg-red-50 text-red-700' : 'bg-amber-50 text-amber-800',
+              )}
+            >
+              {difference === 0 ? 'Gaveta confere' : `${difference < 0 ? 'Falta' : 'Sobra'} de ${formatMoney(Math.abs(difference))}`}
+            </p>
+          )}
+          <Field label="Observação (opcional)" hint="Ex.: o outro computador travou.">
+            {(id) => <Textarea id={id} maxLength={300} value={note} onChange={(e) => setNote(e.target.value)} />}
+          </Field>
+          {error && (
+            <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">
+              {error}
+            </p>
+          )}
+          <Button type="submit" size="lg" className="w-full" loading={loading} disabled={!valid}>
+            Transferir para este aparelho
+          </Button>
         </form>
       )}
     </Modal>

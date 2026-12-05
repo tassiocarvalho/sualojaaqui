@@ -7,37 +7,87 @@ import { AppException, badRequest, ErrorCode, notFound } from '../../common/erro
 import { toJson } from '../../common/json';
 import { Paginated, toSkipTake } from '../../common/pagination';
 import { assertNotDiscarded, markDiscarded } from '../../common/prisma/discarded';
-import { lockCashSession, lockOperation, POS_TRANSACTION, transactionWithRetry } from '../../common/prisma/locks';
+import { lockCashSessionRow, lockOperation, POS_TRANSACTION, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { cashDifference, CashSummary, normalizeCashSummary, summarizeCashSession } from './domain/cash-summary';
-import { CashMovementDto, CloseCashDto, ListCashSessionsQueryDto, OpenCashDto } from './pos.dto';
+import { CashMovementDto, CloseCashDto, ListCashSessionsQueryDto, OpenCashDto, TransferCashDto } from './pos.dto';
 import { SupervisorAuthorizationService } from './supervisor-authorization.service';
 
+const person = { select: { id: true, name: true } } as const;
+
 const sessionInclude = {
-  openedBy: { select: { id: true, name: true } },
-  closedBy: { select: { id: true, name: true } },
+  openedBy: person,
+  closedBy: person,
   movements: {
     orderBy: { createdAt: 'asc' },
-    include: { user: { select: { id: true, name: true } }, authorizedBy: { select: { id: true, name: true } } },
+    include: { user: person, authorizedBy: person },
   },
+  transfers: { orderBy: { createdAt: 'asc' }, include: { user: person, authorizedBy: person } },
 } satisfies Prisma.CashSessionInclude;
 
 type SessionWithRelations = Prisma.CashSessionGetPayload<{ include: typeof sessionInclude }>;
 
 const movementInclude = {
-  user: { select: { id: true, name: true } },
-  authorizedBy: { select: { id: true, name: true } },
+  user: person,
+  authorizedBy: person,
   session: { select: { terminal: true } },
 } satisfies Prisma.CashMovementInclude;
 
 type MovementWithRelations = Prisma.CashMovementGetPayload<{ include: typeof movementInclude }>;
+
+const transferInclude = {
+  user: person,
+  authorizedBy: person,
+  session: { select: { terminal: true } },
+} satisfies Prisma.CashTransferInclude;
+
+type TransferWithRelations = Prisma.CashTransferGetPayload<{ include: typeof transferInclude }>;
 
 /** O Prisma fora de transação ou o cliente de uma transação aberta. */
 type Db = Prisma.TransactionClient;
 
 const cashClosed = (message = 'Este caixa já foi fechado') =>
   new AppException(HttpStatus.CONFLICT, message, ErrorCode.CASH_CLOSED);
+
+const cashOtherDevice = () =>
+  new AppException(
+    HttpStatus.CONFLICT,
+    'Este turno está com outro aparelho: sangria, suprimento e fechamento são feitos nele. Para fazer aqui, transfira o turno para este aparelho (com um supervisor e a gaveta contada).',
+    ErrorCode.CASH_OTHER_DEVICE,
+  );
+
+const cents = (value: number) => Math.round(value * 100);
+const money = (value: number) => `R$ ${value.toFixed(2).replace('.', ',')}`;
+
+const cashChanged = (expectedCash: number) =>
+  new AppException(
+    HttpStatus.CONFLICT,
+    `O dinheiro esperado na gaveta mudou enquanto ela era contada (agora ${money(expectedCash)}). Confira a gaveta de novo.`,
+    ErrorCode.CASH_CHANGED,
+    { expectedCash },
+  );
+
+/**
+ * O pedido vem do aparelho responsável pelo turno? Turno sem aparelho (aberto antes desta regra): qualquer um.
+ * Num turno com aparelho, um pedido sem identificação (caixa de versão anterior) não: não se sabe de onde vem.
+ */
+const heldBy = (holder: string | null, deviceId: string | undefined) => holder === null || holder === deviceId;
+
+/** O turno visto pelo aparelho que pergunta: com ele, com outro ou sem aparelho (aberto antes desta regra). */
+const deviceRelation = (holder: string | null, deviceId: string | undefined) =>
+  holder === null ? ('unassigned' as const) : holder === deviceId ? ('this' as const) : ('other' as const);
+
+const transferLine = (transfer: SessionWithRelations['transfers'][number]) => ({
+  id: transfer.id,
+  expectedCash: toNumber(transfer.expectedCash),
+  countedCash: toNumber(transfer.countedCash),
+  difference: toNumber(transfer.difference),
+  note: transfer.note,
+  user: transfer.user,
+  authorizedBy: transfer.authorizedBy,
+  createdAt: transfer.createdAt,
+});
 
 @Injectable()
 export class CashService {
@@ -47,16 +97,17 @@ export class CashService {
     private readonly authorization: SupervisorAuthorizationService,
   ) {}
 
-  /** Turno aberto do terminal (com o resumo em tempo real) ou null. */
-  async current(terminal: string) {
+  /** Turno aberto do terminal (com o resumo em tempo real e se ele está com este aparelho) ou null. */
+  async current(terminal: string, deviceId?: string) {
     const session = await this.prisma.cashSession.findFirst({
       where: { terminal, status: CashSessionStatus.OPEN },
       include: sessionInclude,
     });
-    return session ? this.toView(session, await this.summarize(session)) : null;
+    return session ? this.toView(session, await this.summarize(session), deviceId) : null;
   }
 
-  async open(dto: OpenCashDto, user: AuthUser, ip: string) {
+  /** O turno fica com o aparelho que o abriu (ver CashSession.deviceId). */
+  async open(dto: OpenCashDto, user: AuthUser, ip: string, deviceId?: string) {
     const existing = await this.prisma.cashSession.findFirst({
       where: { terminal: dto.terminal, status: CashSessionStatus.OPEN },
     });
@@ -67,7 +118,7 @@ export class CashService {
       // O caixa e o registro da abertura na auditoria são gravados juntos (ou nenhum).
       const opened = await this.prisma.$transaction(async (tx) => {
         const created = await tx.cashSession.create({
-          data: { terminal: dto.terminal, openingAmount: dto.openingAmount, openedById: user.id },
+          data: { terminal: dto.terminal, openingAmount: dto.openingAmount, openedById: user.id, deviceId: deviceId ?? null },
           include: sessionInclude,
         });
         const link = await this.audit.logInTransaction(tx, {
@@ -89,21 +140,23 @@ export class CashService {
       }
       throw error;
     }
-    return this.toView(session, await this.summarize(session));
+    return this.toView(session, await this.summarize(session), deviceId);
   }
 
   /**
    * Sangria (retirada) ou suprimento (entrada) de dinheiro, sempre com justificativa. Idempotente pelo id
    * gerado no caixa: o reenvio de um lançamento cuja resposta se perdeu devolve o que já foi gravado, e o
    * dinheiro esperado na gaveta muda uma vez só. O reenvio não pede de novo a autorização do supervisor
-   * (ela é de uso único e já valeu para o lançamento gravado).
+   * (ela é de uso único e já valeu para o lançamento gravado). Lançamento novo só do aparelho com o turno.
    */
-  async addMovement(sessionId: string, dto: CashMovementDto, user: AuthUser, token: string | undefined, ip: string) {
+  async addMovement(sessionId: string, dto: CashMovementDto, user: AuthUser, token: string | undefined, ip: string, deviceId?: string) {
     if (dto.id) {
       const recorded = await this.prisma.cashMovement.findUnique({ where: { id: dto.id }, include: movementInclude });
       if (recorded) return this.replayed(recorded, sessionId, dto);
     }
     const session = await this.findOpen(sessionId);
+    // Antes de pedir o supervisor: de outro aparelho não sai lançamento neste turno.
+    if (!heldBy(session.deviceId, deviceId)) throw cashOtherDevice();
     const label = dto.type === CashMovementType.WITHDRAWAL ? 'A sangria' : 'O suprimento';
     const authorizedById = await this.authorization.resolve(user, Permission.CASH_MOVEMENT, token, { reason: label });
 
@@ -121,7 +174,11 @@ export class CashService {
           const recorded = await tx.cashMovement.findUnique({ where: { id: dto.id }, include: movementInclude });
           if (recorded) return { created: recorded, link: null, replay: true };
         }
-        if ((await lockCashSession(tx, sessionId, withdrawal ? 'exclusive' : 'share')) !== CashSessionStatus.OPEN) throw cashClosed();
+        // Com o caixa travado, uma transferência do turno não passa no meio deste lançamento.
+        const locked = await lockCashSessionRow(tx, sessionId, withdrawal ? 'exclusive' : 'share');
+        if (locked?.status !== CashSessionStatus.OPEN) throw cashClosed();
+        if (!heldBy(locked.deviceId, deviceId)) throw cashOtherDevice();
+        await this.claim(tx, sessionId, locked.deviceId, deviceId);
         if (withdrawal) {
           const { expectedCash } = await this.summarize(session, tx);
           if (dto.amount > expectedCash) {
@@ -192,15 +249,22 @@ export class CashService {
     return { ...rest, amount: toNumber(movement.amount), terminal: session.terminal, duplicated };
   }
 
-  /** Fecha o turno: congela o resumo e a diferença entre o dinheiro contado e o esperado. */
-  async close(sessionId: string, dto: CloseCashDto, user: AuthUser, ip: string) {
+  /**
+   * Fecha o turno: congela o resumo e a diferença entre o dinheiro contado e o esperado. Só o aparelho com
+   * o turno fecha: uma sangria ou um suprimento sem confirmação do servidor só ele sabe (e ele não deixa
+   * fechar com um pendente). Outro aparelho fecha depois de assumir o turno (transfer).
+   */
+  async close(sessionId: string, dto: CloseCashDto, user: AuthUser, ip: string, deviceId?: string) {
     const session = await this.findOpen(sessionId);
+    if (!heldBy(session.deviceId, deviceId)) throw cashOtherDevice();
 
     // Trava exclusiva: o fechamento espera as vendas, sangrias e recebimentos em andamento terminarem
     // e só então soma o turno. O que chegar depois encontra o caixa fechado e é recusado —
     // nada fica gravado num caixa que já foi conferido.
     const { link } = await transactionWithRetry(this.prisma, async (tx) => {
-      if ((await lockCashSession(tx, sessionId, 'exclusive')) !== CashSessionStatus.OPEN) throw cashClosed();
+      const locked = await lockCashSessionRow(tx, sessionId, 'exclusive');
+      if (locked?.status !== CashSessionStatus.OPEN) throw cashClosed();
+      if (!heldBy(locked.deviceId, deviceId)) throw cashOtherDevice();
       const summary = await this.summarize(session, tx);
       const difference = cashDifference(dto.countedCash, summary.expectedCash);
       await tx.cashSession.update({
@@ -229,7 +293,103 @@ export class CashService {
     });
 
     this.audit.anchor(link);
-    return this.report(sessionId, user);
+    return this.report(sessionId, user, deviceId);
+  }
+
+  /**
+   * Passa o turno para este aparelho (o anterior travou, quebrou ou ficou sem rede), com a autorização de um
+   * supervisor e a gaveta contada. A diferença entre o contado e o esperado fica registrada: é nela que
+   * aparece, por exemplo, um suprimento que o aparelho anterior lançou e nunca chegou ao servidor. Daí em
+   * diante o aparelho anterior não lança mais nada neste turno (o que ele ainda tiver sem confirmação é
+   * recusado), e a gaveta não conta nada duas vezes. Idempotente pelo id gerado no aparelho; quem conta
+   * informa o esperado que viu na tela, e se ele mudou até a gravação a contagem é refeita.
+   */
+  async transfer(sessionId: string, dto: TransferCashDto, user: AuthUser, token: string | undefined, ip: string, deviceId: string | undefined) {
+    if (!deviceId) throw badRequest('Este aparelho não se identificou. Atualize a página e tente de novo.');
+    const recorded = await this.prisma.cashTransfer.findUnique({ where: { id: dto.id }, include: transferInclude });
+    if (recorded) return this.replayedTransfer(recorded, sessionId, deviceId, dto);
+    const session = await this.findOpen(sessionId);
+    if (session.deviceId === deviceId) throw badRequest('Este turno já está com este aparelho');
+    // Antes de pedir o supervisor: o esperado que a pessoa viu ao contar ainda é o de agora.
+    const { expectedCash } = await this.summarize(session);
+    if (cents(expectedCash) !== cents(dto.expectedCash)) throw cashChanged(expectedCash);
+    const authorizedById = await this.authorization.resolve(user, Permission.CASH_TRANSFER, token, { reason: 'Transferir o turno para este aparelho' });
+
+    let result: { created: TransferWithRelations; link: Awaited<ReturnType<AuditService['logInTransaction']>> | null; replay: boolean };
+    try {
+      result = await transactionWithRetry(this.prisma, async (tx) => {
+        // Ordem das travas: a transferência (pelo id) → caixa (ver common/prisma/locks.ts).
+        await lockOperation(tx, dto.id);
+        const again = await tx.cashTransfer.findUnique({ where: { id: dto.id }, include: transferInclude });
+        if (again) return { created: again, link: null, replay: true };
+        // Exclusiva: vendas, sangrias, suprimentos e o fechamento esperam, e a gaveta é conferida parada.
+        const locked = await lockCashSessionRow(tx, sessionId, 'exclusive');
+        if (locked?.status !== CashSessionStatus.OPEN) throw cashClosed();
+        if (locked.deviceId === deviceId) throw badRequest('Este turno já está com este aparelho');
+        const summary = await this.summarize(session, tx);
+        if (cents(summary.expectedCash) !== cents(dto.expectedCash)) throw cashChanged(summary.expectedCash);
+        const difference = cashDifference(dto.countedCash, summary.expectedCash);
+        const created = await tx.cashTransfer.create({
+          data: {
+            id: dto.id,
+            sessionId,
+            fromDeviceId: locked.deviceId,
+            toDeviceId: deviceId,
+            expectedCash: summary.expectedCash,
+            countedCash: dto.countedCash,
+            difference,
+            note: dto.note,
+            userId: user.id,
+            authorizedById,
+          },
+          include: transferInclude,
+        });
+        await tx.cashSession.update({ where: { id: sessionId }, data: { deviceId } });
+        // A transferência e o registro dela na auditoria são gravados juntos (ou nenhum).
+        const link = await this.audit.logInTransaction(tx, {
+          userId: user.id,
+          action: 'cash.transfer',
+          entity: 'cash',
+          entityId: sessionId,
+          details: {
+            terminal: session.terminal,
+            transferId: dto.id,
+            expectedCash: summary.expectedCash,
+            countedCash: dto.countedCash,
+            difference,
+            authorizedById,
+            note: dto.note ?? null,
+          },
+          ip,
+        });
+        return { created, link, replay: false };
+      });
+    } catch (error) {
+      // A mesma transferência gravada ao mesmo tempo por outro envio: devolve a gravada.
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        const again = await this.prisma.cashTransfer.findUnique({ where: { id: dto.id }, include: transferInclude });
+        if (again) return this.replayedTransfer(again, sessionId, deviceId, dto);
+      }
+      throw error;
+    }
+    if (result.replay) return this.replayedTransfer(result.created, sessionId, deviceId, dto);
+    this.audit.anchor(result.link);
+    return { ...transferLine(result.created), sessionId, terminal: result.created.session.terminal, duplicated: false };
+  }
+
+  /** Transferência já gravada devolvida a um reenvio: precisa ser a mesma (turno, aparelho e contagem). */
+  private replayedTransfer(recorded: TransferWithRelations, sessionId: string, deviceId: string, dto: TransferCashDto) {
+    const same = recorded.sessionId === sessionId && recorded.toDeviceId === deviceId && cents(toNumber(recorded.countedCash)) === cents(dto.countedCash);
+    if (!same) {
+      throw new AppException(HttpStatus.CONFLICT, 'Esta transferência já foi registrada com outros dados. Confira o turno do caixa.', ErrorCode.CONFLICT);
+    }
+    return { ...transferLine(recorded), sessionId, terminal: recorded.session.terminal, duplicated: true };
+  }
+
+  /** Turno sem aparelho (aberto antes desta regra): o primeiro aparelho que mexe na gaveta fica com ele. */
+  private async claim(tx: Db, sessionId: string, holder: string | null, deviceId: string | undefined) {
+    if (holder !== null || !deviceId) return;
+    await tx.$executeRaw`UPDATE cash_sessions SET "deviceId" = ${deviceId}::uuid WHERE id = ${sessionId}::uuid AND "deviceId" IS NULL`;
   }
 
   async list(query: ListCashSessionsQueryDto): Promise<Paginated<ReturnType<CashService['toListView']>>> {
@@ -286,11 +446,12 @@ export class CashService {
   }
 
   /** Relatório do turno (abertura, vendas por forma de pagamento, sangrias e fechamento) — usado na reimpressão. */
-  async report(sessionId: string, user: AuthUser) {
+  async report(sessionId: string, user: AuthUser, deviceId?: string) {
     const session = await this.prisma.cashSession.findUnique({ where: { id: sessionId }, include: sessionInclude });
     if (!session) throw notFound('Caixa');
     const canSeeAll = hasPermission(user.role, Permission.SALES_READ);
-    if (!canSeeAll && session.status === CashSessionStatus.CLOSED && session.openedById !== user.id) {
+    // O operador vê o turno fechado que abriu ou que fechou (o turno transferido é fechado por outra pessoa).
+    if (!canSeeAll && session.status === CashSessionStatus.CLOSED && session.openedById !== user.id && session.closedById !== user.id) {
       throw notFound('Caixa');
     }
     const summary =
@@ -301,7 +462,7 @@ export class CashService {
       session.status === CashSessionStatus.CLOSED && session.closedAt
         ? await this.lateSales({ id: session.id, openedAt: session.openedAt, closedAt: session.closedAt })
         : null;
-    return { ...this.toView(session, summary), lateSales };
+    return { ...this.toView(session, summary, deviceId), lateSales };
   }
 
   /**
@@ -391,11 +552,13 @@ export class CashService {
     );
   }
 
-  private toView(session: SessionWithRelations, summary: CashSummary) {
+  private toView(session: SessionWithRelations, summary: CashSummary, deviceId?: string) {
     return {
       id: session.id,
       terminal: session.terminal,
       status: session.status,
+      /** O turno visto por quem pergunta: com este aparelho, com outro ou sem aparelho (anterior à regra). */
+      device: deviceRelation(session.deviceId, deviceId),
       openingAmount: toNumber(session.openingAmount),
       openedAt: session.openedAt,
       openedBy: session.openedBy,
@@ -415,6 +578,8 @@ export class CashService {
         authorizedBy: m.authorizedBy,
         createdAt: m.createdAt,
       })),
+      /** Turno passado de um aparelho para outro, com a gaveta contada na hora. */
+      transfers: session.transfers.map(transferLine),
     };
   }
 

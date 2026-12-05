@@ -86,6 +86,30 @@ export class CloseCashDto {
   note?: string;
 }
 
+/** Turno passado para este aparelho, com a gaveta contada (ver CashService.transfer). */
+export class TransferCashDto {
+  /** Gerado no aparelho: o reenvio da mesma transferência (a resposta se perdeu) devolve a gravada. */
+  @IsUUID()
+  id: string;
+
+  @IsNumber(MONEY, { message: 'Valor contado inválido' })
+  @Min(0)
+  @Max(MAX_MONEY)
+  countedCash: number;
+
+  /** Dinheiro esperado que a pessoa viu ao contar: se mudou até a gravação, ela confere a gaveta de novo. */
+  @IsNumber(MONEY, { message: 'Valor esperado inválido' })
+  @Min(-MAX_MONEY)
+  @Max(MAX_MONEY)
+  expectedCash: number;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(300)
+  note?: string;
+}
+
 export class ListCashSessionsQueryDto extends PaginationQueryDto {
   @IsOptional()
   @Type(() => Date)
@@ -231,12 +255,21 @@ export class KitResolutionDto {
   @Max(499)
   index: number;
 
+  /**
+   * Saiu o próprio produto, vendido como produto simples (vale só para o que hoje é simples: o kit que
+   * virou produto simples perto da hora da venda). Sem os itens.
+   */
+  @IsOptional()
+  @IsBoolean()
+  simple?: boolean;
+
+  @ValidateIf((dto: KitResolutionDto) => dto.simple !== true || dto.components !== undefined)
   @ValidateNested({ each: true })
   @Type(() => SoldKitComponentDto)
   @IsArray()
   @ArrayMinSize(1, { message: 'Informe os itens que saíram no kit' })
   @ArrayMaxSize(30)
-  components: SoldKitComponentDto[];
+  components?: SoldKitComponentDto[];
 }
 
 /** Item retirado do cupom antes de finalizar — vai para a auditoria. */

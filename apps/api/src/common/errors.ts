@@ -24,6 +24,13 @@ export enum ErrorCode {
   KIT_VALIDATION_REQUIRED = 'KIT_VALIDATION_REQUIRED',
   /** A forma de pagamento da venda foi excluída depois dela: recriada com o mesmo nome, a venda entra. */
   PAYMENT_METHOD_REMOVED = 'PAYMENT_METHOD_REMOVED',
+  /**
+   * O turno está com outro aparelho: sangria, suprimento e fechamento só no aparelho responsável (o que
+   * ficou sem confirmação do servidor só ele sabe). Outro aparelho assume o turno por transferência.
+   */
+  CASH_OTHER_DEVICE = 'CASH_OTHER_DEVICE',
+  /** O dinheiro esperado na gaveta mudou enquanto ela era contada (transferência): confere-se de novo. */
+  CASH_CHANGED = 'CASH_CHANGED',
 }
 
 export class AppException extends HttpException {

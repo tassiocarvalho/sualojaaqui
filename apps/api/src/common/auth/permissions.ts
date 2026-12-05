@@ -28,6 +28,8 @@ export enum Permission {
   POS_CANCEL = 'pos:cancel',
   /** Sangria e suprimento. */
   CASH_MOVEMENT = 'cash:movement',
+  /** Passar o turno de um caixa para outro aparelho (com a gaveta contada). */
+  CASH_TRANSFER = 'cash:transfer',
   /** Consultar vendas e caixas de todos os operadores. */
   SALES_READ = 'sales:read',
   /** Troca e devolução de venda (o operador sem ela pede autorização do supervisor). */
@@ -81,6 +83,7 @@ const MANAGER: Permission[] = [
   Permission.POS_CREDIT,
   Permission.SALE_RECONCILE,
   Permission.CASH_MOVEMENT,
+  Permission.CASH_TRANSFER,
   Permission.SALES_READ,
   Permission.REPORT_READ,
   Permission.MOVEMENT_READ,
@@ -105,6 +108,7 @@ export const AUTHORIZABLE_PERMISSIONS = [
   Permission.POS_DISCOUNT,
   Permission.POS_CANCEL,
   Permission.CASH_MOVEMENT,
+  Permission.CASH_TRANSFER,
   Permission.POS_RETURN,
   Permission.POS_CREDIT,
   Permission.SALE_RECONCILE,

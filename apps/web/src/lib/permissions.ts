@@ -19,6 +19,7 @@ export const P = {
   POS_DISCOUNT: 'pos:discount',
   POS_CANCEL: 'pos:cancel',
   CASH_MOVEMENT: 'cash:movement',
+  CASH_TRANSFER: 'cash:transfer',
   SALES_READ: 'sales:read',
   POS_RETURN: 'pos:return',
   POS_CREDIT: 'pos:credit',

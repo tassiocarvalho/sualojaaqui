@@ -1,7 +1,9 @@
+import { deviceId } from './device';
+
 /**
  * Cliente HTTP da aplicação.
  *  - envia o cookie de sessão (httpOnly) automaticamente;
- *  - adiciona o cabeçalho anti-CSRF exigido pela API;
+ *  - adiciona o cabeçalho anti-CSRF exigido pela API e a identificação deste aparelho (turno do caixa);
  *  - quando a API pede PIN, abre o diálogo de PIN e repete a requisição;
  *  - quando a ação exige um supervisor (caixa), abre o diálogo de autorização e repete com o token.
  */
@@ -101,6 +103,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   const headers: Record<string, string> = {
     Accept: 'application/json',
     'X-Requested-With': 'XMLHttpRequest',
+    'X-Device-Id': deviceId(),
     ...options.headers,
   };
   if (options.body !== undefined) headers['Content-Type'] = 'application/json';

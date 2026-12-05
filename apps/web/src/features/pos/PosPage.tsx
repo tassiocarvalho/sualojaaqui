@@ -46,7 +46,7 @@ import { usePrinter } from '../printing/usePrinter';
 import { cashKey, invalidateSalesData, readTerminal, saveTerminal, useCurrentCash } from './api';
 import { CART_CHANGED, cartReducer, emptyCart, loadCart, saveCart, updateStoredCart, type CartState } from './cart';
 import { usePendingAttempt } from './cash-movement-attempt';
-import { CashMovementModal, CloseCashModal, OpenCashScreen } from './components/CashModals';
+import { CashMovementModal, CloseCashModal, OpenCashScreen, TransferCashModal } from './components/CashModals';
 import { CustomerPickerModal } from './components/CustomerPickerModal';
 import { PaymentModal } from './components/PaymentModal';
 import { MoreActionsModal, ReceiptModal, VoucherModal } from './components/PostSaleModals';
@@ -67,6 +67,7 @@ type ModalName =
   | 'orderDiscount'
   | 'cashMovement'
   | 'closeCash'
+  | 'transfer'
   | 'switchOperator'
   | 'sales'
   | 'quote'
@@ -706,6 +707,16 @@ export function PosPage() {
                 : 'Conferindo a venda anterior com o servidor…'}
             </p>
           )}
+          {session.device === 'other' && (
+            <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">
+              <p className="min-w-0 flex-1">
+                <span className="font-medium">Este turno está aberto em outro aparelho.</span> Sangria, suprimento e fechamento são feitos nele.
+              </p>
+              <Button size="sm" variant="outline" onClick={() => setModal('transfer')}>
+                Transferir para este aparelho
+              </Button>
+            </div>
+          )}
           <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-slate-200 bg-white shadow-card">
             {hasItems ? (
               <div className="h-full overflow-y-auto">
@@ -985,6 +996,24 @@ export function PosPage() {
           void queryClient.invalidateQueries({ queryKey: cashKey(terminal) });
           closeModal();
         }}
+        onTransfer={() => setModal('transfer')}
+        onDeviceChanged={() => void queryClient.invalidateQueries({ queryKey: cashKey(terminal) })}
+      />
+      <TransferCashModal
+        open={modal === 'transfer'}
+        sessionId={session.id}
+        onClose={closeModal}
+        onDone={(transfer) => {
+          toast.success('Turno transferido para este aparelho', {
+            description:
+              transfer.difference === 0
+                ? 'A gaveta conferiu com o esperado.'
+                : `${transfer.difference > 0 ? 'Sobra' : 'Falta'} de ${formatMoney(Math.abs(transfer.difference))} na contagem: confira com o aparelho anterior.`,
+            duration: 15_000,
+          });
+          void queryClient.invalidateQueries({ queryKey: ['cash'] });
+          closeModal();
+        }}
       />
       {modal === 'closeCash' && (
         <CloseCashModal
@@ -993,6 +1022,7 @@ export function PosPage() {
           pendingSales={sessionPendingSales}
           pendingMovement={pendingMovement}
           onResolveMovement={() => setModal('cashMovement')}
+          onTransfer={() => setModal('transfer')}
           onClose={closeModal}
           onClosed={(closed) => {
             toast.success('Caixa fechado');

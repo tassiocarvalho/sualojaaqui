@@ -16,25 +16,30 @@ export interface KitToValidate {
   productId: string;
   name: string;
   reason: string;
+  /** Hoje é produto simples (o kit virou produto simples perto da venda): pode ter saído o próprio produto. */
+  simpleNow?: boolean;
   sold: KitPart[] | null;
   current: KitPart[];
   versions: { validFrom: string; validTo: string | null; components: KitPart[] }[];
 }
 
-export interface KitResolution {
-  index: number;
-  components: { productId: string; quantity: number }[];
-}
+/** O que o gerente validou: os itens que saíram ou, no produto que hoje é simples, o próprio produto. */
+export type KitResolution = { index: number; components: { productId: string; quantity: number }[] } | { index: number; simple: true };
 
 interface Option {
   label: string;
   parts: KitPart[];
+  /** Saiu o próprio produto, como produto simples (sem itens). */
+  simple?: boolean;
 }
 
 const sameParts = (a: KitPart[], b: KitPart[]) =>
   a.length === b.length && a.every((part) => b.some((other) => other.productId === part.productId && other.quantity === part.quantity));
 
-/** Composições conhecidas do kit, sem repetir: a que o caixa registrou, a de hoje e as anteriores. */
+/**
+ * Composições conhecidas do kit, sem repetir: a que o caixa registrou, a de hoje e as anteriores. Se hoje
+ * ele é produto simples, também a de ter saído o próprio produto.
+ */
 function optionsFor(kit: KitToValidate): Option[] {
   const candidates: Option[] = [
     ...(kit.sold?.length ? [{ label: 'Itens registrados no caixa', parts: kit.sold }] : []),
@@ -46,7 +51,8 @@ function optionsFor(kit: KitToValidate): Option[] {
       parts: version.components,
     })),
   ];
-  return candidates.filter((option, i) => option.parts.length > 0 && candidates.findIndex((other) => sameParts(other.parts, option.parts)) === i);
+  const compositions = candidates.filter((option, i) => option.parts.length > 0 && candidates.findIndex((other) => sameParts(other.parts, option.parts)) === i);
+  return kit.simpleNow ? [...compositions, { label: 'O próprio produto, vendido como produto simples', parts: [], simple: true }] : compositions;
 }
 
 /**
@@ -85,10 +91,12 @@ export function KitValidationDialog({
     const value = parseQuantity(text ?? '');
     return Number.isFinite(value) && value >= 0 && /^\s*\d+([.,]\d{1,3})?\s*$/.test(text ?? '') ? value : null;
   };
-  const resolutions = kits.map((kit) => {
+  const resolutions = kits.map((kit): KitResolution | null => {
     const pick = chosen[kit.index];
     if (!pick) return null;
-    const parts = optionsFor(kit)[pick.option].parts.map((part) => ({ productId: part.productId, quantity: quantityOf(pick.quantities[part.productId]) }));
+    const option = optionsFor(kit)[pick.option];
+    if (option.simple) return { index: kit.index, simple: true };
+    const parts = option.parts.map((part) => ({ productId: part.productId, quantity: quantityOf(pick.quantities[part.productId]) }));
     if (parts.some((part) => part.quantity === null)) return null;
     const components = parts.filter((part) => part.quantity! > 0) as { productId: string; quantity: number }[];
     return components.length ? { index: kit.index, components } : null;
@@ -127,12 +135,16 @@ export function KitValidationDialog({
                     <input type="radio" name={`kit-${kit.index}`} checked={pick?.option === i} onChange={() => choose(kit, i)} className="mt-1" />
                     <span className="min-w-0">
                       <span className="block font-medium text-slate-800">{option.label}</span>
-                      <span className="block text-xs break-words text-slate-500">{option.parts.map((part) => `${formatInput(part.quantity, 3)} × ${part.name}`).join(', ')}</span>
+                      <span className="block text-xs break-words text-slate-500">
+                        {option.simple
+                          ? `Sai do estoque o próprio "${kit.name}", sem os itens do kit.`
+                          : option.parts.map((part) => `${formatInput(part.quantity, 3)} × ${part.name}`).join(', ')}
+                      </span>
                     </span>
                   </label>
                 ))}
               </div>
-              {pick && (
+              {pick && !options[pick.option].simple && (
                 <ul className="mt-3 space-y-1.5 border-t border-slate-100 pt-3">
                   {options[pick.option].parts.map((part) => {
                     const invalid = quantityOf(pick.quantities[part.productId]) === null;

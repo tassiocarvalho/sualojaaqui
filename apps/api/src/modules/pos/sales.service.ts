@@ -14,7 +14,7 @@ import { assertNotDiscarded, markDiscarded } from '../../common/prisma/discarded
 import { compareIds, lockCashSession, lockCustomer, lockOperation, lockSale, transactionWithRetry } from '../../common/prisma/locks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { type AuditEntry, AuditService } from '../audit/audit.service';
-import { type KitPartRef, sameParts } from '../products/domain/kit-composition';
+import { type KitPartRef, sameParts, statesDuring } from '../products/domain/kit-composition';
 import { SettingsService } from '../settings/settings.service';
 import { StockService } from '../stock/stock.service';
 import { calculateSale, fromCents, SaleRuleError, settlePayments } from './domain/sale-calculator';
@@ -358,24 +358,32 @@ export class SalesService {
 
   /**
    * Composição de cada item: null para produto simples; para kit, os itens que saíram e o custo deles.
-   * O caixa manda a composição que viu na hora da venda:
+   * O caixa manda a composição que viu na hora da venda (lista vazia: viu um produto simples):
    *  - igual à atual: vale a atual;
    *  - venda online diferente: recusada (o kit mudou no meio do atendimento; o operador refaz o item);
    *  - venda offline diferente: vale a vendida, se o kit teve essa composição numa época em que o caixa
    *    podia conhecê-la (kit_composition_versions); a diferença vai para a auditoria;
-   *  - venda offline de um caixa antigo, sem a composição: vale a que estava em vigor na hora da venda,
-   *    se não houve troca perto dela (o relógio do caixa pode estar errado).
+   *  - venda offline de um caixa antigo, sem a composição (o campo nem veio): vale o que o produto era na
+   *    hora da venda pelo histórico, se foi uma coisa só perto dela (o relógio do caixa pode estar errado):
+   *    os itens da composição daquela data, mesmo que hoje ele seja produto simples, ou o próprio produto,
+   *    se ele nunca foi kit naquela época.
    * Nos demais casos (composição que o kit nunca teve, produto simples que virou kit, item que virou kit
-   * ou saiu do cadastro, troca perto da hora da venda) ninguém escolhe sozinho: a venda pede a validação
-   * do gerente (KIT_VALIDATION_REQUIRED, com as composições conhecidas). Na conciliação, ele informa os
-   * itens que de fato saíram (kitResolutions), e só então o estoque se move.
+   * ou saiu do cadastro, troca ou conversão perto da hora da venda) ninguém escolhe sozinho: a venda pede a
+   * validação do gerente (KIT_VALIDATION_REQUIRED, com as composições conhecidas). Na conciliação, ele
+   * informa os itens que de fato saíram, ou que saiu o próprio produto, se hoje ele é simples
+   * (kitResolutions), e só então o estoque se move.
    */
   private async soldCompositions(dto: CreateSaleDto, byId: Map<string, SaleProduct>, offline: boolean, adjustments: string[] | null) {
     const conflict = (name: string, detail: string) =>
       new AppException(HttpStatus.CONFLICT, `A composição de "${name}" mudou${detail}. Confira o kit e passe o item de novo.`, ErrorCode.CONFLICT);
-    const resolutions = new Map((dto.kitResolutions ?? []).map((r) => [r.index, r.components.map((c) => ({ productId: c.productId, quantity: c.quantity }))]));
+    // Validação do gerente por item: os itens que saíram, ou null quando saiu o próprio produto (simples hoje).
+    const resolutions = new Map<number, KitPartRef[] | null>();
+    for (const resolution of dto.kitResolutions ?? []) {
+      if (resolutions.has(resolution.index)) throw badRequest('O mesmo item do kit foi validado duas vezes');
+      if (resolution.simple && resolution.components?.length) throw badRequest('Informe os itens que saíram ou que saiu o próprio produto, não os dois');
+      resolutions.set(resolution.index, resolution.simple ? null : (resolution.components ?? []).map((c) => ({ productId: c.productId, quantity: c.quantity })));
+    }
     if (resolutions.size && !adjustments) throw badRequest('Os itens do kit só são validados na conciliação do gerente');
-    if (resolutions.size !== (dto.kitResolutions?.length ?? 0)) throw badRequest('O mesmo item do kit foi validado duas vezes');
     if ([...resolutions.keys()].some((index) => index >= dto.items.length)) throw badRequest('O item do kit validado não existe nesta venda');
 
     const currentOf = (product: SaleProduct): KitPartRef[] =>
@@ -387,18 +395,26 @@ export class SalesService {
     dto.items.forEach((item, index) => {
       const product = byId.get(item.productId)!;
       const current = currentOf(product);
+      // undefined: caixa de versão antiga, que não manda a composição; []: o caixa viu um produto simples.
       const sold = item.kitComponents?.map((c) => ({ productId: c.productId, quantity: c.quantity }));
-      if (!product.isKit && !sold?.length) {
+      if (sold === undefined) {
+        if (!offline) {
+          // Online o operador está no balcão: vale o cadastro de agora.
+          decisions[index] = { refs: product.isKit ? current : null, source: 'current' };
+        } else {
+          // Offline, o histórico diz o que o produto era na hora da venda (hoje ele pode ser outra coisa).
+          decisions[index] = null;
+          checks.push({ index, product, sold: null });
+        }
+      } else if (!product.isKit && !sold.length) {
         decisions[index] = { refs: null, source: 'current' }; // produto simples, vendido como simples
-      } else if (sold && sameParts(sold, current)) {
+      } else if (product.isKit && sameParts(sold, current)) {
         decisions[index] = { refs: current, source: 'current' };
       } else if (!offline) {
-        // Online o operador está no balcão: um caixa antigo (sem a composição) usa o cadastro de agora.
-        if (sold === undefined) decisions[index] = { refs: current, source: 'current' };
-        else throw conflict(product.name, ' durante a venda');
+        throw conflict(product.name, ' durante a venda');
       } else {
         decisions[index] = null;
-        checks.push({ index, product, sold: sold ?? null });
+        checks.push({ index, product, sold });
       }
     });
 
@@ -436,21 +452,28 @@ export class SalesService {
           pending.push({ ...check, reason, versions });
         }
       } else {
-        // Caixa antigo: a composição em vigor na hora da venda, se não mudou perto dela.
-        const near = versions.filter((v) => v.validFrom.getTime() <= at + skew && (!v.validTo || v.validTo.getTime() > at - skew));
-        const distinct = near.filter((v, i) => near.findIndex((w) => sameParts(w.components, v.components)) === i);
-        if (distinct.length === 1 && distinct[0].components.length) decisions[check.index] = { refs: distinct[0].components, source: 'version' };
+        // Caixa antigo: o que o produto era perto da hora da venda, pelo histórico. Uma coisa só decide:
+        // a composição daquela data (mesmo que hoje ele seja produto simples) ou o próprio produto, se ele
+        // era e continua simples. Duas (troca de composição, conversão em kit ou em simples): o gerente valida.
+        const { simple, kits } = statesDuring(versions, check.product.createdAt, new Date(at - skew), new Date(at + skew));
+        if (!simple && kits.length === 1) decisions[check.index] = { refs: kits[0], source: 'version' };
+        else if (simple && !kits.length && !check.product.isKit) decisions[check.index] = { refs: null, source: 'current' };
         else {
-          const reason = near.length
-            ? 'o caixa não mandou a composição e o kit mudou perto da hora da venda'
-            : 'o caixa não mandou a composição e não há composição registrada para a hora da venda';
+          const reason =
+            kits.length > 1
+              ? 'o caixa não mandou a composição e o kit mudou perto da hora da venda'
+              : simple && kits.length
+                ? `o caixa não mandou a composição e o produto ${check.product.isKit ? 'virou kit' : 'deixou de ser kit'} perto da hora da venda`
+                : simple && versions.length
+                  ? 'na hora da venda era um produto simples, e agora é kit'
+                  : 'o caixa não mandou a composição e não há composição registrada para a hora da venda';
           pending.push({ ...check, reason, versions });
         }
       }
     }
 
     // Os itens precisam ser produtos simples que existem: um item que virou kit (ou saiu do cadastro) não tem estoque próprio.
-    const validatedIds = [...resolutions.values()].flatMap((refs) => refs.map((r) => r.productId));
+    const validatedIds = [...resolutions.values()].flatMap((refs) => refs?.map((r) => r.productId) ?? []);
     const refIds = [...new Set([...decisions.flatMap((d) => d?.refs?.map((r) => r.productId) ?? []), ...validatedIds])];
     const components = new Map(
       (await this.prisma.product.findMany({ where: { id: { in: refIds } }, select: { id: true, name: true, costPrice: true, isKit: true } })).map((p) => [p.id, p]),
@@ -478,7 +501,14 @@ export class SalesService {
     if (unresolved.length) throw await this.kitValidationRequired(unresolved, currentOf);
     for (const kit of pending) {
       const refs = resolutions.get(kit.index)!;
-      if (!validParts(kit.product.id, refs)) {
+      if (refs === null) {
+        // Saiu o próprio produto: só vale para o que hoje é produto simples (um kit não tem estoque próprio).
+        if (kit.product.isKit) throw badRequest(`"${kit.product.name}" é kit hoje: informe os itens que saíram do balcão`);
+        decisions[kit.index] = { refs: null, source: 'validated' };
+        adjustments?.push(`Kit "${kit.product.name}": validado pelo gerente como produto simples (saiu o próprio produto)`);
+        continue;
+      }
+      if (!refs.length || !validParts(kit.product.id, refs)) {
         throw badRequest(`Itens validados inválidos no kit "${kit.product.name}": use produtos simples do cadastro, sem repetir e sem o próprio kit`);
       }
       decisions[kit.index] = { refs, source: 'validated' };
@@ -522,6 +552,8 @@ export class SalesService {
           productId: kit.product.id,
           name: kit.product.name,
           reason: kit.reason,
+          // Hoje é produto simples: o gerente também pode validar que saiu o próprio produto.
+          simpleNow: !kit.product.isKit,
           sold: kit.sold ? named(kit.sold) : null,
           current: named(currentOf(kit.product)),
           versions: kit.versions.slice(-5).map((v) => ({ validFrom: v.validFrom, validTo: v.validTo, components: named(v.components) })),

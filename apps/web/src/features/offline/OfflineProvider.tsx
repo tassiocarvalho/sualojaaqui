@@ -6,6 +6,7 @@ import { formatMoney } from '@/lib/format';
 import type { Product, Sale } from '@/lib/types';
 import { useAuth } from '../auth/AuthProvider';
 import type { DiscardResult } from './discard-result';
+import type { KitResolution } from './KitValidationDialog';
 import { downloadAll } from './download-all';
 import {
   catalog,
@@ -81,7 +82,7 @@ interface OfflineContextValue {
    */
   submitSale: (sale: PendingSale, options: { headers?: Record<string, string>; timeoutMs: number }) => Promise<SubmitResult>;
   /** Registra uma venda recusada com a autorização do gerente (conciliação, fica na auditoria). */
-  reconcileSale: (id: string, extra?: { kitResolutions?: { index: number; components: { productId: string; quantity: number }[] }[] }) => Promise<ReconcileResult>;
+  reconcileSale: (id: string, extra?: { kitResolutions?: KitResolution[] }) => Promise<ReconcileResult>;
   /** retryFailed: tenta de novo também o que deu erro antes (envio pedido pelo usuário). */
   sync: (options?: { retryFailed?: boolean; confirmLegacyOperator?: boolean }) => Promise<void>;
   /** Descarta da fila depois de conferir no servidor se o registro já foi gravado (ver discard-result.ts). */
@@ -343,7 +344,7 @@ export function OfflineProvider({ children }: { children: ReactNode }) {
    * tem a permissão vê o pedido de PIN); os ajustes ficam na auditoria. Sai da fila só com a confirmação.
    */
   const reconcileSale = useCallback(
-    async (id: string, extra: { kitResolutions?: { index: number; components: { productId: string; quantity: number }[] }[] } = {}): Promise<ReconcileResult> => {
+    async (id: string, extra: { kitResolutions?: KitResolution[] } = {}): Promise<ReconcileResult> => {
       if (syncingRef.current) return { outcome: 'busy' };
       let result: ReconcileResult = { outcome: 'busy' };
       try {
