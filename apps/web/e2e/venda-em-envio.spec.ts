@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { PRODUCT, USERS } from './global-setup';
-import { closeOpenedContexts, count, newComputer, openPos, productStock, query, scan, storedCart } from './support';
+import { closeOpenedContexts, confirmPayment, count, newComputer, openPos, productStock, query, scan, storedCart } from './support';
 
 /**
  * A venda entregue ao envio (pagamento confirmado, resposta do servidor ainda não chegou) fica a mesma
@@ -29,9 +29,9 @@ async function holdSale(page: Page) {
   return { isHeld, release };
 }
 
-async function confirmPayment(page: Page) {
+async function finishSale(page: Page) {
   await page.keyboard.press('F5');
-  await page.getByRole('dialog', { name: 'Pagamento' }).getByRole('textbox').first().press('Enter');
+  await confirmPayment(page);
 }
 
 /** Bipa de novo, se o campo de busca deixar (durante o envio ele pode estar travado). */
@@ -57,7 +57,7 @@ test('Esc, bipe, Delete e F5 durante o envio não mudam nem cancelam a venda ent
   await scan(page);
   const { saleId } = (await storedCart(page))!;
   const { isHeld, release } = await holdSale(page);
-  await confirmPayment(page);
+  await finishSale(page);
   await isHeld;
 
   await page.keyboard.press('Escape'); // fecha o diálogo de pagamento
@@ -90,7 +90,7 @@ test('duas abas no mesmo cupom: a segunda não finaliza nem altera a venda em en
   // O operador age na aba da frente (aba de trás tem animações e foco pausados pelo navegador).
   await first.bringToFront();
   const { isHeld, release } = await holdSale(first);
-  await confirmPayment(first);
+  await finishSale(first);
   await isHeld;
 
   await second.bringToFront();
@@ -116,7 +116,7 @@ test('volta ao caixa (sem recarregar) com a venda em envio: o cupom continua tra
   const { saleId } = (await storedCart(page))!;
   const salesBefore = await count('sales');
   const { isHeld, release } = await holdSale(page);
-  await confirmPayment(page);
+  await finishSale(page);
   await isHeld;
 
   await page.keyboard.press('Escape');
@@ -190,7 +190,7 @@ test('caixa aberto de novo enquanto confere a venda anterior: nada pode ser fina
   const page = await openPos(await newComputer(browser, { terminal: 'CX-ENVIO-RECUPERA' }));
   await scan(page);
   const cart = await storedCart(page);
-  await confirmPayment(page);
+  await finishSale(page);
   await expect(page.getByText('Caixa livre')).toBeVisible();
   const salesBefore = await count('sales');
 
@@ -220,7 +220,7 @@ test('conferência sem resposta do servidor com o cupom já em envio: libera o c
   const page = await openPos(await newComputer(browser, { terminal }));
   await scan(page);
   const cart = await storedCart(page);
-  await confirmPayment(page);
+  await finishSale(page);
   await expect(page.getByText('Caixa livre')).toBeVisible();
   const salesBefore = await count('sales');
 

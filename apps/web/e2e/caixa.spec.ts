@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import pg from 'pg';
 import { PRODUCT, USERS } from './global-setup';
+import { confirmPayment } from './support';
 
 /**
  * Fluxo real no navegador, só pelo teclado como no caixa: login → abrir o caixa → bipar → pagar →
@@ -86,7 +87,7 @@ test('sem internet a venda fica no computador e sobe sozinha quando a conexão v
   await search.press('Enter');
   await expect(page.getByText(PRODUCT.name).first()).toBeVisible();
   await page.keyboard.press('F5');
-  await page.getByRole('dialog').getByRole('textbox').first().press('Enter');
+  await confirmPayment(page);
   await expect(page.getByText(/salva offline/i).first()).toBeVisible();
   expect(await salesCount()).toBe(1);
 

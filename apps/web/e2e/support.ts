@@ -74,11 +74,21 @@ export async function scan(page: Page) {
   await expect(page.getByText(PRODUCT.name).first()).toBeVisible();
 }
 
+/**
+ * Confirma o pagamento com o valor que o diálogo já preenche (Enter, como no balcão). Espera o valor
+ * aparecer: um Enter antes disso confirma R$ 0,00 e a venda não sai.
+ */
+export async function confirmPayment(page: Page) {
+  const amount = page.getByRole('dialog', { name: 'Pagamento' }).getByRole('textbox').first();
+  await expect(amount).not.toHaveValue('');
+  await amount.press('Enter');
+}
+
 /** Bipa o produto e finaliza no dinheiro (F5 e Enter, como no balcão). */
 export async function sell(page: Page) {
   await scan(page);
   await page.keyboard.press('F5');
-  await page.getByRole('dialog').getByRole('textbox').first().press('Enter');
+  await confirmPayment(page);
 }
 
 /** Sangria ou suprimento pelo F6. */

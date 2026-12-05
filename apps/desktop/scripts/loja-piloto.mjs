@@ -77,7 +77,8 @@ try {
   api.stderr.on('data', (chunk) => (output += chunk));
   for (let i = 0; ; i++) {
     if (api.exitCode !== null) throw new Error(`A API do piloto encerrou:\n${output.slice(-3000)}`);
-    if (await fetch(`${base}/settings`).then((r) => r.ok, () => false)) break;
+    // Qualquer resposta HTTP serve (a rota pode pedir login): a API está de pé.
+    if (await fetch(`${base}/settings`).then(() => true, () => false)) break;
     if (i > 180) throw new Error(`A API do piloto não subiu:\n${output.slice(-3000)}`);
     await new Promise((r) => setTimeout(r, 500));
   }

@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { PRODUCT, USERS } from './global-setup';
-import { closeOpenedContexts, count, crashAndReopen, newComputer, openPos as openTerminal, sell } from './support';
+import { closeOpenedContexts, confirmPayment, count, crashAndReopen, newComputer, openPos as openTerminal, sell } from './support';
 
 /**
  * Envio sem resposta: o servidor gravou a venda, mas a resposta não chegou ao caixa (tempo esgotado).
@@ -43,7 +43,7 @@ test('descartar uma venda cujo envio ficou sem resposta avisa que ela já está 
     await search.press('Enter');
     await expect(page.getByText(PRODUCT.name).first()).toBeVisible();
     await page.keyboard.press('F5');
-    await page.getByRole('dialog').getByRole('textbox').first().press('Enter');
+    await confirmPayment(page);
     await expect(page.getByText(/salva offline|salva neste computador/i).first()).toBeVisible();
     expect(await salesCount()).toBe(before + 1); // o servidor gravou
 
