@@ -74,10 +74,18 @@ atualização (`d67273a`). Desktop 13/13.
 | `npm run test:integration` | 14 arquivos, 102 testes |
 | `npm run test:e2e` | 29 passaram, 2 pulados (capturas do site, só com `CAPTURAS_SITE=1`) |
 
-## Pendências no instalador Windows
+## Homologação do instalador Windows
 
-O job do Windows no CI homologa o instalador gerado desta branch (instalação nova, atualização da
-1.3.1, segunda abertura, restauração do backup de antes da atualização, reinstalação). Não cobertos
-por automação: atualização sobre a 1.4.0 do piloto já instalada (backup novo "antes-da-1.4.0" com os
-dados do piloto e migração `turno_por_aparelho`), dois computadores reais no mesmo terminal pela rede
-da loja, e instalador sem assinatura digital (aviso do SmartScreen).
+CI 47537695984 (commit `508056c`), todos os jobs verdes. Instalador homologado
+`VL-Estoque-Setup-1.4.0.exe`, SHA-256 `3cb9ad795106558d057674b3e6a8ee611c97137aa36fb38fb4be14faf75bd354`.
+
+- Instalação nova, atualização da 1.3.1, segunda abertura, restauração e reinstalação: OK (16 migrações).
+- **Atualização sobre a 1.4.0 do piloto:** o instalador que foi para a loja (SHA-256 `b2e52db8…`,
+  conferido) atualizou a loja da 1.3.1 e trabalhou nela pelo próprio programa (`loja-piloto.mjs`):
+  2 vendas, suprimento, um turno fechado e outro aberto, backup "antes-da-1.4.0" de 20 registros. O
+  instalador novo foi por cima: backup novo de 62 registros (não o do piloto), o do piloto continua
+  lá, dados iguais, migração aplicada; restaurado, o backup novo volta a loja como estava no piloto e
+  a dona entra com a auditoria íntegra.
+
+Ainda fora da automação: dois computadores reais no mesmo terminal pela rede da loja, a
+transferência feita por um gerente de verdade e o aviso do SmartScreen (instalador sem assinatura).
