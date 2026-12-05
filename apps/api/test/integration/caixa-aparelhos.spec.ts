@@ -1,0 +1,183 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { ApiClient, adminClient, createUser, newId, startApp, TestContext } from './helpers';
+
+/**
+ * O mesmo turno aberto em dois aparelhos (os dois com o mesmo nome de terminal). A sangria ou o suprimento
+ * sem confirmação fica guardado só no aparelho que lançou: se o envio nem saiu dele, o servidor não sabe
+ * que ele existe. Por isso o turno fica com o aparelho que o abriu: só ele lança sangria e suprimento e
+ * fecha o caixa. Outro aparelho assume o turno só por transferência, autorizada por um supervisor e com a
+ * gaveta contada. Aparelhos de terminais diferentes (gavetas diferentes) seguem independentes.
+ */
+let ctx: TestContext;
+let manager: ApiClient;
+let managerId: string;
+let cashier: ApiClient;
+const MANAGER_PIN = '246810';
+
+beforeAll(async () => {
+  ctx = await startApp();
+  const admin = await adminClient(ctx.baseUrl);
+  const createdManager = await createUser(admin, ctx.baseUrl, { username: 'gerente', role: 'MANAGER', pin: MANAGER_PIN });
+  manager = createdManager.client;
+  managerId = createdManager.id;
+  cashier = (await createUser(admin, ctx.baseUrl, { username: 'operador', role: 'CASHIER' })).client;
+});
+afterAll(() => ctx?.close());
+
+const movements = (sessionId: string) => ctx.prisma.cashMovement.count({ where: { sessionId } });
+const supply = (id = newId()) => ({ id, type: 'SUPPLY', amount: 5, reason: 'Troco do banco' });
+
+/** Abre o turno do terminal com R$ 50,00. */
+async function openOn(client: ApiClient, terminal: string) {
+  const opened = await client.post('/cash/open', { terminal, openingAmount: 50 });
+  expect(opened.status, JSON.stringify(opened.body)).toBe(201);
+  return opened.body.id as string;
+}
+
+/** O supervisor libera, com usuário e PIN no aparelho do operador, a transferência do turno. */
+async function authorizeTransfer(client: ApiClient) {
+  const authorization = await client.post('/pos/authorize', { username: 'gerente', pin: MANAGER_PIN, permission: 'cash:transfer' });
+  expect(authorization.status, JSON.stringify(authorization.body)).toBe(200);
+  return authorization.body.token as string;
+}
+
+describe('o mesmo turno em dois aparelhos', () => {
+  it('suprimento que nem saiu do aparelho A: o B não fecha o turno; depois da resolução e da transferência com supervisor, fecha sem diferença', async () => {
+    const a = manager.onDevice(newId());
+    const b = cashier.onDevice(newId());
+    const sessionId = await openOn(a, 'CX-DOIS-ANTES');
+    const pending = supply(); // ficou no aparelho A: o envio não chegou ao servidor
+
+    // O aparelho B tenta fechar o mesmo turno com R$ 55,00 contados: recusado, o turno está com o A.
+    const closing = await b.post(`/cash/${sessionId}/close`, { countedCash: 55 });
+    expect(closing.status, JSON.stringify(closing.body)).toBe(409);
+    expect(closing.body.code).toBe('CASH_OTHER_DEVICE');
+    // O B vê o turno sabendo que ele está com outro aparelho, e também não mexe na gaveta.
+    expect((await b.get('/cash/current?terminal=CX-DOIS-ANTES')).body).toMatchObject({ id: sessionId, device: 'other' });
+    expect((await a.get('/cash/current?terminal=CX-DOIS-ANTES')).body.device).toBe('this');
+    const otherSupply = await b.post(`/cash/${sessionId}/movements`, supply());
+    expect(otherSupply.status).toBe(409);
+    expect(otherSupply.body.code).toBe('CASH_OTHER_DEVICE');
+    expect((await ctx.prisma.cashSession.findUniqueOrThrow({ where: { id: sessionId } })).status).toBe('OPEN');
+    expect(await movements(sessionId)).toBe(0);
+
+    // Resolução no aparelho A: o mesmo suprimento (mesmo id) chega agora e entra uma vez.
+    const resent = await a.post(`/cash/${sessionId}/movements`, pending);
+    expect(resent.status).toBe(201);
+    expect(resent.body).toMatchObject({ id: pending.id, duplicated: false });
+    // Resolvido, o turno continua com o aparelho A: o B só fecha depois de assumir o turno.
+    expect((await b.post(`/cash/${sessionId}/close`, { countedCash: 55 })).body.code).toBe('CASH_OTHER_DEVICE');
+
+    // Transferência: sem supervisor, não; com ele e a gaveta contada (R$ 55,00), o turno passa para o B.
+    const transfer = { id: newId(), countedCash: 55, expectedCash: 55, note: 'Aparelho A travou' };
+    const denied = await b.post(`/cash/${sessionId}/transfer`, transfer);
+    expect(denied.status, JSON.stringify(denied.body)).toBe(403);
+    expect(denied.body).toMatchObject({ code: 'AUTHORIZATION_REQUIRED', permission: 'cash:transfer' });
+    b.supervisorToken = await authorizeTransfer(b);
+    const transferred = await b.post(`/cash/${sessionId}/transfer`, transfer);
+    b.supervisorToken = undefined;
+    expect(transferred.status, JSON.stringify(transferred.body)).toBe(200);
+    expect(transferred.body).toMatchObject({ id: transfer.id, expectedCash: 55, countedCash: 55, difference: 0, duplicated: false, authorizedBy: { id: managerId } });
+    // O reenvio da mesma transferência (resposta perdida) devolve a gravada, sem pedir o supervisor de novo.
+    expect((await b.post(`/cash/${sessionId}/transfer`, transfer)).body).toMatchObject({ id: transfer.id, duplicated: true });
+    expect(await ctx.prisma.cashTransfer.count({ where: { sessionId } })).toBe(1);
+    expect((await b.get('/cash/current?terminal=CX-DOIS-ANTES')).body.device).toBe('this');
+    expect((await a.get('/cash/current?terminal=CX-DOIS-ANTES')).body.device).toBe('other');
+
+    // Agora quem não mexe na gaveta é o A.
+    expect((await a.post(`/cash/${sessionId}/movements`, supply())).body.code).toBe('CASH_OTHER_DEVICE');
+    expect((await a.post(`/cash/${sessionId}/close`, { countedCash: 55 })).body.code).toBe('CASH_OTHER_DEVICE');
+
+    // O operador do B (que não abriu o turno) fecha e recebe o relatório do turno.
+    const closed = await b.post(`/cash/${sessionId}/close`, { countedCash: 55 });
+    expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+    expect(closed.body).toMatchObject({ status: 'CLOSED', expectedCash: 55, countedCash: 55, difference: 0 });
+    expect(await movements(sessionId)).toBe(1);
+    // O reenvio atrasado do aparelho A devolve o lançamento gravado, sem lançar de novo.
+    expect((await a.post(`/cash/${sessionId}/movements`, pending)).body).toMatchObject({ id: pending.id, duplicated: true });
+    expect(await movements(sessionId)).toBe(1);
+    const log = await ctx.prisma.auditLog.findFirstOrThrow({ where: { action: 'cash.transfer', entityId: sessionId } });
+    expect(log.details).toMatchObject({ expectedCash: 55, countedCash: 55, difference: 0, authorizedById: managerId });
+  });
+
+  it('suprimento gravado com a resposta perdida: a transferência confere a gaveta com ele, e o reenvio do aparelho A não duplica', async () => {
+    const a = manager.onDevice(newId());
+    const b = cashier.onDevice(newId());
+    const sessionId = await openOn(a, 'CX-DOIS-DEPOIS');
+    const pending = supply();
+    expect((await a.post(`/cash/${sessionId}/movements`, pending)).status).toBe(201); // gravado; a resposta não chegou ao A
+
+    expect((await b.post(`/cash/${sessionId}/close`, { countedCash: 55 })).body.code).toBe('CASH_OTHER_DEVICE');
+
+    // A gaveta foi contada olhando um resumo antigo (R$ 50,00): o servidor recusa e informa o valor de agora.
+    b.supervisorToken = await authorizeTransfer(b);
+    const stale = await b.post(`/cash/${sessionId}/transfer`, { id: newId(), countedCash: 55, expectedCash: 50 });
+    expect(stale.status, JSON.stringify(stale.body)).toBe(409);
+    expect(stale.body).toMatchObject({ code: 'CASH_CHANGED', expectedCash: 55 });
+    expect(await ctx.prisma.cashTransfer.count({ where: { sessionId } })).toBe(0);
+
+    b.supervisorToken = await authorizeTransfer(b);
+    const transferred = await b.post(`/cash/${sessionId}/transfer`, { id: newId(), countedCash: 55, expectedCash: 55 });
+    b.supervisorToken = undefined;
+    expect(transferred.status, JSON.stringify(transferred.body)).toBe(200);
+    expect(transferred.body.difference).toBe(0);
+
+    const closed = await b.post(`/cash/${sessionId}/close`, { countedCash: 55 });
+    expect(closed.body).toMatchObject({ status: 'CLOSED', expectedCash: 55, difference: 0 });
+    expect((await a.post(`/cash/${sessionId}/movements`, pending)).body).toMatchObject({ id: pending.id, duplicated: true });
+    expect(await movements(sessionId)).toBe(1);
+  });
+
+  it('aparelho A fora do ar: a transferência registra a sobra contada; o suprimento lançado no B fecha sem diferença, e o envio atrasado do A é recusado', async () => {
+    const a = manager.onDevice(newId());
+    const b = manager.onDevice(newId());
+    const sessionId = await openOn(a, 'CX-DOIS-FORA');
+    const pending = supply(); // nunca saiu do A
+
+    // Quem tem a permissão (o gerente) transfere sem pedir outro supervisor.
+    const transferred = await b.post(`/cash/${sessionId}/transfer`, { id: newId(), countedCash: 55, expectedCash: 50, note: 'Aparelho A sem rede' });
+    expect(transferred.status, JSON.stringify(transferred.body)).toBe(200);
+    expect(transferred.body).toMatchObject({ expectedCash: 50, countedCash: 55, difference: 5, authorizedBy: null });
+
+    // O supervisor reconhece o suprimento feito no A e o lança no B (o turno agora é dele).
+    const recorded = await b.post(`/cash/${sessionId}/movements`, { ...supply(), reason: 'Suprimento feito no aparelho A sem confirmação' });
+    expect(recorded.status, JSON.stringify(recorded.body)).toBe(201);
+    // O envio do A que chega depois da transferência é recusado: a gaveta não conta o suprimento duas vezes.
+    const late = await a.post(`/cash/${sessionId}/movements`, pending);
+    expect(late.status).toBe(409);
+    expect(late.body.code).toBe('CASH_OTHER_DEVICE');
+
+    const closed = await b.post(`/cash/${sessionId}/close`, { countedCash: 55 });
+    expect(closed.body).toMatchObject({ status: 'CLOSED', expectedCash: 55, difference: 0 });
+    expect(closed.body.transfers).toEqual([expect.objectContaining({ expectedCash: 50, countedCash: 55, difference: 5 })]);
+    expect(await movements(sessionId)).toBe(1);
+  });
+
+  it('terminais diferentes (gavetas diferentes) seguem independentes, inclusive ao mesmo tempo', async () => {
+    const a = manager.onDevice(newId());
+    const b = manager.onDevice(newId());
+    const [first, second] = await Promise.all([openOn(a, 'CX-GAVETA-1'), openOn(b, 'CX-GAVETA-2')]);
+    const [s1, s2] = await Promise.all([
+      a.post(`/cash/${first}/movements`, supply()),
+      b.post(`/cash/${second}/movements`, { id: newId(), type: 'WITHDRAWAL', amount: 20, reason: 'Depósito no cofre' }),
+    ]);
+    expect([s1.status, s2.status]).toEqual([201, 201]);
+    const [c1, c2] = await Promise.all([a.post(`/cash/${first}/close`, { countedCash: 55 }), b.post(`/cash/${second}/close`, { countedCash: 30 })]);
+    expect(c1.body).toMatchObject({ status: 'CLOSED', expectedCash: 55, difference: 0 });
+    expect(c2.body).toMatchObject({ status: 'CLOSED', expectedCash: 30, difference: 0 });
+  });
+
+  it('turno aberto antes da atualização (sem aparelho registrado): o primeiro aparelho que mexe na gaveta fica com ele', async () => {
+    const legacy = manager; // sem o cabeçalho do aparelho, como o caixa da versão anterior
+    const sessionId = await openOn(legacy, 'CX-ANTIGO');
+    expect((await legacy.get('/cash/current?terminal=CX-ANTIGO')).body.device).toBe('unassigned');
+    const a = manager.onDevice(newId());
+    expect((await a.post(`/cash/${sessionId}/movements`, supply())).status).toBe(201);
+    expect((await a.get('/cash/current?terminal=CX-ANTIGO')).body.device).toBe('this');
+    const b = manager.onDevice(newId());
+    expect((await b.post(`/cash/${sessionId}/close`, { countedCash: 55 })).body.code).toBe('CASH_OTHER_DEVICE');
+    // Sem identificação também não: o servidor não sabe se o pedido vem do aparelho do turno.
+    expect((await legacy.post(`/cash/${sessionId}/close`, { countedCash: 55 })).body.code).toBe('CASH_OTHER_DEVICE');
+    expect((await a.post(`/cash/${sessionId}/close`, { countedCash: 55 })).body).toMatchObject({ status: 'CLOSED', difference: 0 });
+  });
+});

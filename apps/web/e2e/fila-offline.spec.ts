@@ -133,7 +133,8 @@ test('resposta que não confirma a venda (página de um portal de Wi-Fi): a vend
 });
 
 test('suprimento sem resposta: o reenvio devolve o lançamento gravado e a gaveta muda uma vez', async ({ browser }) => {
-  const page = await openPos(browser, USERS.admin);
+  // Terminal próprio: sangria e suprimento só saem do aparelho com o turno (o "Caixa 01" é de outro computador).
+  const page = await openTerminal(await newComputer(browser, { user: USERS.admin, terminal: 'CX-SUPRIMENTO' }));
   const before = await count('cash_movements');
   let calls = 0;
   // 1º envio: o servidor grava, mas a resposta se perde.

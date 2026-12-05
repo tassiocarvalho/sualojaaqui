@@ -153,6 +153,111 @@ describe('kit cuja composição vendida não pode ser confirmada', () => {
   });
 });
 
+describe('venda offline antiga de kit que virou produto simples', () => {
+  let soap: { id: string; categoryId: string };
+  let towel: { id: string };
+  const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000);
+
+  beforeAll(async () => {
+    soap = await seedProduct(ctx.prisma, { name: 'Sabonete', sku: 'SIMP-X', salePrice: 2, stock: 50 });
+    towel = await seedProduct(ctx.prisma, { name: 'Toalha', sku: 'SIMP-Y', salePrice: 9, stock: 50 });
+  });
+
+  /** Kit (1 sabonete + 2 toalhas) desde 30 dias atrás, que virou produto simples em `convertedAt` e passou a ter 7 unidades. */
+  async function convertedKit(sku: string, convertedAt: Date) {
+    const id = await kit(`Kit banho ${sku}`, sku, [{ productId: soap.id, quantity: 1 }, { productId: towel.id, quantity: 2 }], soap.categoryId);
+    const converted = await admin.request('PATCH', `/products/${id}`, { isKit: false }, pin);
+    expect(converted.status, JSON.stringify(converted.body)).toBe(200);
+    expect(await ctx.prisma.kitComponent.count({ where: { kitId: id } })).toBe(0);
+    await ctx.prisma.kitCompositionVersion.updateMany({ where: { kitId: id }, data: { validFrom: daysAgo(30), validTo: convertedAt } });
+    await ctx.prisma.product.update({ where: { id }, data: { currentStock: 7 } });
+    return id;
+  }
+  const stocks = async (kitId: string) => ({ soap: await stockOf(soap.id), towel: await stockOf(towel.id), product: await stockOf(kitId) });
+  const legacySale = (productId: string, occurredAt: Date, extra: Record<string, unknown> = {}) =>
+    offlineSale([{ productId, quantity: 1, unitPrice: 10, ...extra }], { occurredAt: occurredAt.toISOString() });
+
+  it('sem kitComponents (caixa antigo), com a composição inequívoca na data: baixa os itens do kit e preserva o saldo do produto', async () => {
+    const id = await convertedKit('SIMP-K1', daysAgo(1));
+    const before = await stocks(id);
+    const sale = legacySale(id, daysAgo(3)); // três dias atrás o produto era o kit, e a conversão foi bem depois
+
+    const sent = await ana.client.post('/sales', sale);
+    expect(sent.status, JSON.stringify(sent.body)).toBe(201);
+    expect(await stocks(id)).toEqual({ soap: before.soap - 1, towel: before.towel - 2, product: before.product });
+    expect(await ctx.prisma.stockMovement.count({ where: { productId: id } })).toBe(0);
+    const item = await ctx.prisma.saleItem.findFirstOrThrow({ where: { saleId: sale.id } });
+    expect(item.kitComponents).toEqual(expect.arrayContaining([{ productId: soap.id, quantity: 1 }, { productId: towel.id, quantity: 2 }]));
+    const log = await ctx.prisma.auditLog.findFirstOrThrow({ where: { action: 'sale.kit-changed', entityId: sale.id } });
+    expect(JSON.stringify(log.details)).toContain('"source":"version"');
+  });
+
+  it('venda perto da conversão: pede a validação do gerente, nada se move antes dela, e ele valida pelos itens ou como produto simples', async () => {
+    const convertedAt = daysAgo(2);
+    const id = await convertedKit('SIMP-K2', convertedAt);
+    const near = (hours: number) => legacySale(id, new Date(convertedAt.getTime() + hours * 3_600_000));
+    const before = await stocks(id);
+
+    // Duas horas antes da conversão: era kit, mas o relógio do caixa pode estar errado.
+    const asKit = near(-2);
+    const refused = await ana.client.post('/sales', asKit);
+    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+    expect(refused.body.code).toBe('KIT_VALIDATION_REQUIRED');
+    expect(refused.body.kits).toEqual([
+      expect.objectContaining({
+        index: 0,
+        productId: id,
+        simpleNow: true,
+        sold: null,
+        current: [],
+        versions: [expect.objectContaining({ components: expect.arrayContaining([expect.objectContaining({ productId: towel.id, name: 'Toalha', quantity: 2 })]) })],
+      }),
+    ]);
+    expect(await stocks(id)).toEqual(before);
+    expect(await ctx.prisma.sale.count({ where: { id: asKit.id } })).toBe(0);
+
+    // O gerente confere: saíram o sabonete e as duas toalhas.
+    const validated = await reconcile(asKit, { kitResolutions: [{ index: 0, components: [{ productId: soap.id, quantity: 1 }, { productId: towel.id, quantity: 2 }] }] });
+    expect(validated.status, JSON.stringify(validated.body)).toBe(201);
+    expect(await stocks(id)).toEqual({ ...before, soap: before.soap - 1, towel: before.towel - 2 });
+
+    // Outra venda perto da conversão em que saiu o próprio produto (já simples): o gerente valida assim.
+    const asSimple = near(1);
+    expect((await ana.client.post('/sales', asSimple)).body.code).toBe('KIT_VALIDATION_REQUIRED');
+    expect(await stocks(id)).toEqual({ ...before, soap: before.soap - 1, towel: before.towel - 2 });
+    const simple = await reconcile(asSimple, { kitResolutions: [{ index: 0, simple: true }] });
+    expect(simple.status, JSON.stringify(simple.body)).toBe(201);
+    expect(await stocks(id)).toEqual({ soap: before.soap - 1, towel: before.towel - 2, product: before.product - 1 });
+    const log = await ctx.prisma.auditLog.findFirstOrThrow({ where: { action: 'sale.reconcile', entityId: asSimple.id } });
+    expect(JSON.stringify(log.details)).toContain('como produto simples');
+    // "Produto simples" só vale para o que é simples hoje: num kit, o gerente informa os itens que saíram.
+    const kitToday = await kit('Kit banho atual', 'SIMP-KH', [{ productId: soap.id, quantity: 1 }], soap.categoryId);
+    const unknown = offlineSale([{ productId: kitToday, quantity: 1, unitPrice: 10, kitComponents: [{ productId: towel.id, quantity: 5 }] }]);
+    const wrong = await reconcile(unknown, { kitResolutions: [{ index: 0, simple: true }] });
+    expect(wrong.status, JSON.stringify(wrong.body)).toBe(400);
+    expect(await ctx.prisma.sale.count({ where: { id: unknown.id } })).toBe(0);
+  });
+
+  it('lista vazia de kitComponents (o caixa registrou um produto simples) não é o mesmo que ausente: baixa o próprio produto', async () => {
+    const id = await convertedKit('SIMP-K3', daysAgo(1));
+    const before = await stocks(id);
+    const sale = legacySale(id, daysAgo(3), { kitComponents: [] });
+    const sent = await ana.client.post('/sales', sale);
+    expect(sent.status, JSON.stringify(sent.body)).toBe(201);
+    expect(await stocks(id)).toEqual({ ...before, product: before.product - 1 });
+    expect((await ctx.prisma.saleItem.findFirstOrThrow({ where: { saleId: sale.id } })).kitComponents).toBeNull();
+  });
+
+  it('produto que sempre foi simples: a venda antiga sem kitComponents baixa o próprio produto, sem pedir validação', async () => {
+    const shampoo = await seedProduct(ctx.prisma, { name: 'Xampu', sku: 'SIMP-S', salePrice: 10, stock: 20 });
+    const sale = legacySale(shampoo.id, daysAgo(3));
+    const sent = await ana.client.post('/sales', sale);
+    expect(sent.status, JSON.stringify(sent.body)).toBe(201);
+    expect(await stockOf(shampoo.id)).toBe(19);
+    expect(await ctx.prisma.auditLog.count({ where: { action: 'sale.kit-changed', entityId: sale.id } })).toBe(0);
+  });
+});
+
 describe('forma de pagamento que mudou entre a venda e o reenvio', () => {
   let product: { id: string };
   let voucher: { id: string };

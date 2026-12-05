@@ -58,6 +58,8 @@ export interface ApiResponse<T = any> {
 export class ApiClient {
   private cookie = '';
   supervisorToken?: string;
+  /** Aparelho de onde as requisições saem (o navegador manda o dele no cabeçalho X-Device-Id). */
+  deviceId?: string;
 
   constructor(private readonly baseUrl: string) {}
 
@@ -72,6 +74,7 @@ export class ApiClient {
     if (options.csrf !== false) headers['x-requested-with'] = 'XMLHttpRequest';
     if (this.cookie) headers.cookie = this.cookie;
     if (this.supervisorToken) headers['x-supervisor-token'] = this.supervisorToken;
+    if (this.deviceId) headers['x-device-id'] = this.deviceId;
 
     const response = await fetch(`${this.baseUrl}${path}`, {
       method,
@@ -99,6 +102,14 @@ export class ApiClient {
 
   async login(username: string, password: string) {
     return this.post('/auth/login', { username, password });
+  }
+
+  /** A mesma pessoa logada em outro aparelho (sem gastar um login: a API limita os logins por minuto). */
+  onDevice(deviceId: string) {
+    const copy = new ApiClient(this.baseUrl);
+    copy.cookie = this.cookie;
+    copy.deviceId = deviceId;
+    return copy;
   }
 
   hasSession() {
