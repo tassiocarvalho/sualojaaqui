@@ -562,6 +562,8 @@ export function TransferCashModal({
   const [loading, setLoading] = useState(false);
   /** O mesmo id em todas as tentativas desta contagem: o reenvio (resposta perdida) não transfere duas vezes. */
   const [transferId, setTransferId] = useState(uuid);
+  /** Enviada sem resposta: pode já ter sido gravada, então só vai de novo com a mesma contagem. */
+  const [unconfirmed, setUnconfirmed] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -569,6 +571,7 @@ export function TransferCashModal({
     setNote('');
     setError(undefined);
     setTransferId(uuid());
+    setUnconfirmed(false);
   }, [open]);
 
   const countedValue = parseMoney(counted);
@@ -596,6 +599,9 @@ export function TransferCashModal({
         setCounted('');
         void refetch();
         setError(e.message);
+      } else if (outcomeUnknown(e)) {
+        setUnconfirmed(true);
+        setError(`${errorMessage(e)}. A transferência pode já ter sido registrada: envie de novo com a mesma contagem para conferir.`);
       } else if (!isCanceled(e)) {
         setError(errorMessage(e));
       }
@@ -624,7 +630,7 @@ export function TransferCashModal({
             <label htmlFor="transfer-counted" className="mb-1.5 block text-sm font-medium text-slate-700">
               Dinheiro contado na gaveta
             </label>
-            <MoneyInput id="transfer-counted" autoFocus value={counted} onChange={(e) => setCounted(e.target.value)} />
+            <MoneyInput id="transfer-counted" autoFocus value={counted} readOnly={unconfirmed} onChange={(e) => setCounted(e.target.value)} />
           </div>
           {difference !== null && (
             <p
@@ -646,7 +652,7 @@ export function TransferCashModal({
             </p>
           )}
           <Button type="submit" size="lg" className="w-full" loading={loading} disabled={!valid}>
-            Transferir para este aparelho
+            {unconfirmed ? 'Enviar de novo' : 'Transferir para este aparelho'}
           </Button>
         </form>
       )}

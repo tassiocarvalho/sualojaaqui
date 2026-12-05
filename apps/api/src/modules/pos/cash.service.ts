@@ -50,10 +50,13 @@ type Db = Prisma.TransactionClient;
 const cashClosed = (message = 'Este caixa já foi fechado') =>
   new AppException(HttpStatus.CONFLICT, message, ErrorCode.CASH_CLOSED);
 
-const cashOtherDevice = () =>
+/** Sem identificação (deviceId ausente): a tela é de uma versão anterior, guardada no navegador. */
+const cashOtherDevice = (deviceId?: string) =>
   new AppException(
     HttpStatus.CONFLICT,
-    'Este turno está com outro aparelho: sangria, suprimento e fechamento são feitos nele. Para fazer aqui, transfira o turno para este aparelho (com um supervisor e a gaveta contada).',
+    deviceId
+      ? 'Este turno está com outro aparelho: sangria, suprimento e fechamento são feitos nele. Para fazer aqui, transfira o turno para este aparelho (com um supervisor e a gaveta contada).'
+      : 'Esta tela é de uma versão anterior do sistema e não identifica o aparelho. Atualize a página (F5) e tente de novo.',
     ErrorCode.CASH_OTHER_DEVICE,
   );
 
@@ -99,10 +102,16 @@ export class CashService {
 
   /** Turno aberto do terminal (com o resumo em tempo real e se ele está com este aparelho) ou null. */
   async current(terminal: string, deviceId?: string) {
-    const session = await this.prisma.cashSession.findFirst({
+    let session = await this.prisma.cashSession.findFirst({
       where: { terminal, status: CashSessionStatus.OPEN },
       include: sessionInclude,
     });
+    // Turno aberto antes da regra de aparelho: o primeiro aparelho que abre a tela do caixa fica com ele
+    // (o aparelho com um lançamento pendente está com a tela aberta), e não o primeiro que tenta fechar.
+    if (session && session.deviceId === null && deviceId) {
+      await this.claim(this.prisma, session.id, deviceId);
+      session = await this.prisma.cashSession.findUnique({ where: { id: session.id }, include: sessionInclude });
+    }
     return session ? this.toView(session, await this.summarize(session), deviceId) : null;
   }
 
@@ -156,7 +165,7 @@ export class CashService {
     }
     const session = await this.findOpen(sessionId);
     // Antes de pedir o supervisor: de outro aparelho não sai lançamento neste turno.
-    if (!heldBy(session.deviceId, deviceId)) throw cashOtherDevice();
+    if (!heldBy(session.deviceId, deviceId)) throw cashOtherDevice(deviceId);
     const label = dto.type === CashMovementType.WITHDRAWAL ? 'A sangria' : 'O suprimento';
     const authorizedById = await this.authorization.resolve(user, Permission.CASH_MOVEMENT, token, { reason: label });
 
@@ -175,10 +184,13 @@ export class CashService {
           if (recorded) return { created: recorded, link: null, replay: true };
         }
         // Com o caixa travado, uma transferência do turno não passa no meio deste lançamento.
-        const locked = await lockCashSessionRow(tx, sessionId, withdrawal ? 'exclusive' : 'share');
+        // Turno sem aparelho que este pedido vai assumir: trava exclusiva (como a sangria), para dois
+        // aparelhos não disputarem o mesmo turno com a trava compartilhada (o que daria impasse).
+        const claiming = session.deviceId === null && Boolean(deviceId);
+        const locked = await lockCashSessionRow(tx, sessionId, withdrawal || claiming ? 'exclusive' : 'share');
         if (locked?.status !== CashSessionStatus.OPEN) throw cashClosed();
-        if (!heldBy(locked.deviceId, deviceId)) throw cashOtherDevice();
-        await this.claim(tx, sessionId, locked.deviceId, deviceId);
+        if (!heldBy(locked.deviceId, deviceId)) throw cashOtherDevice(deviceId);
+        if (locked.deviceId === null && deviceId && !(await this.claim(tx, sessionId, deviceId))) throw cashOtherDevice(deviceId);
         if (withdrawal) {
           const { expectedCash } = await this.summarize(session, tx);
           if (dto.amount > expectedCash) {
@@ -256,7 +268,7 @@ export class CashService {
    */
   async close(sessionId: string, dto: CloseCashDto, user: AuthUser, ip: string, deviceId?: string) {
     const session = await this.findOpen(sessionId);
-    if (!heldBy(session.deviceId, deviceId)) throw cashOtherDevice();
+    if (!heldBy(session.deviceId, deviceId)) throw cashOtherDevice(deviceId);
 
     // Trava exclusiva: o fechamento espera as vendas, sangrias e recebimentos em andamento terminarem
     // e só então soma o turno. O que chegar depois encontra o caixa fechado e é recusado —
@@ -264,7 +276,7 @@ export class CashService {
     const { link } = await transactionWithRetry(this.prisma, async (tx) => {
       const locked = await lockCashSessionRow(tx, sessionId, 'exclusive');
       if (locked?.status !== CashSessionStatus.OPEN) throw cashClosed();
-      if (!heldBy(locked.deviceId, deviceId)) throw cashOtherDevice();
+      if (!heldBy(locked.deviceId, deviceId)) throw cashOtherDevice(deviceId);
       const summary = await this.summarize(session, tx);
       const difference = cashDifference(dto.countedCash, summary.expectedCash);
       await tx.cashSession.update({
@@ -387,9 +399,11 @@ export class CashService {
   }
 
   /** Turno sem aparelho (aberto antes desta regra): o primeiro aparelho que mexe na gaveta fica com ele. */
-  private async claim(tx: Db, sessionId: string, holder: string | null, deviceId: string | undefined) {
-    if (holder !== null || !deviceId) return;
-    await tx.$executeRaw`UPDATE cash_sessions SET "deviceId" = ${deviceId}::uuid WHERE id = ${sessionId}::uuid AND "deviceId" IS NULL`;
+  private async claim(db: Db, sessionId: string, deviceId: string) {
+    // false: outro aparelho ficou com ele antes (o pedido não pode seguir como se fosse o responsável).
+    const updated = await db.$executeRaw`
+      UPDATE cash_sessions SET "deviceId" = ${deviceId}::uuid WHERE id = ${sessionId}::uuid AND "deviceId" IS NULL AND status = 'OPEN'`;
+    return updated === 1;
   }
 
   async list(query: ListCashSessionsQueryDto): Promise<Paginated<ReturnType<CashService['toListView']>>> {

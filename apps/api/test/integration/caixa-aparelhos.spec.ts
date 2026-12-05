@@ -180,4 +180,35 @@ describe('o mesmo turno em dois aparelhos', () => {
     expect((await legacy.post(`/cash/${sessionId}/close`, { countedCash: 55 })).body.code).toBe('CASH_OTHER_DEVICE');
     expect((await a.post(`/cash/${sessionId}/close`, { countedCash: 55 })).body).toMatchObject({ status: 'CLOSED', difference: 0 });
   });
+
+  it('turno sem aparelho: o primeiro aparelho que abre o caixa fica com ele, antes de qualquer lançamento', async () => {
+    const sessionId = await openOn(manager, 'CX-ANTIGO-TELA');
+    const a = manager.onDevice(newId());
+    const b = manager.onDevice(newId());
+    // O aparelho A abre a tela do caixa (e pode ter um suprimento pendente guardado nele).
+    expect((await a.get('/cash/current?terminal=CX-ANTIGO-TELA')).body.device).toBe('this');
+    expect((await b.get('/cash/current?terminal=CX-ANTIGO-TELA')).body.device).toBe('other');
+    expect((await b.post(`/cash/${sessionId}/close`, { countedCash: 50 })).body.code).toBe('CASH_OTHER_DEVICE');
+    expect((await ctx.prisma.cashSession.findUniqueOrThrow({ where: { id: sessionId } })).status).toBe('OPEN');
+  });
+
+  it('turno sem aparelho, dois suprimentos de aparelhos diferentes ao mesmo tempo: um fica com o turno, o outro é recusado', async () => {
+    for (let round = 0; round < 5; round++) {
+      const sessionId = await openOn(manager, `CX-ANTIGO-DISPUTA-${round}`);
+      const [first, second] = await Promise.all([
+        manager.onDevice(newId()).post(`/cash/${sessionId}/movements`, supply()),
+        manager.onDevice(newId()).post(`/cash/${sessionId}/movements`, supply()),
+      ]);
+      expect([first.status, second.status].sort(), JSON.stringify([first.body, second.body])).toEqual([201, 409]);
+      expect([first.body.code, second.body.code]).toContain('CASH_OTHER_DEVICE');
+      expect(await movements(sessionId)).toBe(1);
+    }
+  });
+
+  it('pedido sem identificação do aparelho num turno com aparelho: a mensagem pede para atualizar a página', async () => {
+    const sessionId = await openOn(manager.onDevice(newId()), 'CX-TELA-ANTIGA');
+    const refused = await manager.post(`/cash/${sessionId}/close`, { countedCash: 50 });
+    expect(refused.body.code).toBe('CASH_OTHER_DEVICE');
+    expect(refused.body.message).toMatch(/atualize a página/i);
+  });
 });

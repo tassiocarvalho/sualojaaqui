@@ -21,6 +21,8 @@ CREATE TABLE "cash_transfers" (
 );
 
 CREATE INDEX "cash_transfers_sessionId_idx" ON "cash_transfers"("sessionId");
+CREATE INDEX "cash_transfers_userId_idx" ON "cash_transfers"("userId");
+CREATE INDEX "cash_transfers_authorizedById_idx" ON "cash_transfers"("authorizedById");
 
 ALTER TABLE "cash_transfers" ADD CONSTRAINT "cash_transfers_sessionId_fkey" FOREIGN KEY ("sessionId") REFERENCES "cash_sessions"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 

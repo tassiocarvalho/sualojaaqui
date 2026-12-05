@@ -322,6 +322,8 @@ model CashTransfer {
   createdAt      DateTime    @default(now())
 
   @@index([sessionId])
+  @@index([userId])
+  @@index([authorizedById])
   @@map("cash_transfers")
 }
 
