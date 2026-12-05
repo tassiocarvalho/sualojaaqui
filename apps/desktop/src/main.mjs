@@ -309,10 +309,13 @@ async function startServices(config) {
     setStatus('Guardando uma cópia conferida dos dados antes de atualizar...');
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     try {
-      // Uma abertura anterior já tentou esta atualização e parou no meio: vale o backup de antes dela.
+      // Uma abertura anterior já tentou esta mesma atualização e parou no meio: vale o backup de antes dela.
+      // O backup anota o que faltava aplicar: um de antes de outra atualização (mesmo número de versão) não serve.
       preUpdateBackup =
-        firstPreUpdateBackup(preUpdateBackupDir, app.getVersion(), config.recoveryKey) ??
-        (await backups.verifiedBackup(preUpdateBackupDir, config.recoveryKey, `vl-estoque-antes-da-${app.getVersion()}-${stamp}.vlbak`));
+        firstPreUpdateBackup(preUpdateBackupDir, app.getVersion(), config.recoveryKey, pending) ??
+        (await backups.verifiedBackup(preUpdateBackupDir, config.recoveryKey, `vl-estoque-antes-da-${app.getVersion()}-${stamp}.vlbak`, {
+          pendingMigrations: pending,
+        }));
       if (preUpdateBackup.reused) writeLog(`Atualização retomada: vale o backup de antes dela, ${preUpdateBackup.file}`);
     } catch (error) {
       throw new Error(

@@ -37,22 +37,47 @@ describe('backup de antes da atualização', () => {
 });
 
 describe('abertura que não terminou de atualizar', () => {
+  /** Backup protegido como o do app, com as atualizações do banco que faltavam quando ele foi feito. */
+  const writeBackup = (folder, key, name, rows, pendingMigrations) =>
+    writeFileSync(
+      join(folder, name),
+      encryptBackup(gzipSync(JSON.stringify({ format: 1, app: 'vl-estoque', createdAt: '2026-12-04T12:00:00Z', ...(pendingMigrations && { pendingMigrations }), tables: { products: rows } })), key),
+    );
+
   it('reaproveita o backup de antes de qualquer mudança (o mais antigo legível da versão), sem fazer outro', () => {
     const folder = join(dir, 'reaproveita');
     mkdirSync(folder, { recursive: true });
     const key = generateRecoveryKey();
-    const write = (name, rows) =>
-      writeFileSync(join(folder, name), encryptBackup(gzipSync(JSON.stringify({ format: 1, app: 'vl-estoque', createdAt: '2026-12-04T12:00:00Z', tables: { products: rows } })), key));
+    const pending = ['20261204120000_sangria_sem_duplicar', '20261204130000_venda_impressao_digital'];
     writeFileSync(join(folder, 'vl-estoque-antes-da-1.4.0-2026-12-04T11-00-00-000Z.vlbak'), 'arquivo pela metade');
-    write('vl-estoque-antes-da-1.4.0-2026-12-04T12-00-00-000Z.vlbak', [{ id: 1 }, { id: 2 }]);
-    write('vl-estoque-antes-da-1.4.0-2026-12-04T13-00-00-000Z.vlbak', [{ id: 1 }]);
-    write('vl-estoque-antes-da-1.3.9-2026-11-01T10-00-00-000Z.vlbak', [{ id: 9 }]);
+    writeBackup(folder, key, 'vl-estoque-antes-da-1.4.0-2026-12-04T12-00-00-000Z.vlbak', [{ id: 1 }, { id: 2 }], pending);
+    writeBackup(folder, key, 'vl-estoque-antes-da-1.4.0-2026-12-04T13-00-00-000Z.vlbak', [{ id: 1 }], pending.slice(1));
+    writeBackup(folder, key, 'vl-estoque-antes-da-1.3.9-2026-11-01T10-00-00-000Z.vlbak', [{ id: 9 }], pending);
 
-    const found = firstPreUpdateBackup(folder, '1.4.0', key);
+    // A primeira atualização do banco entrou e a segunda falhou: falta só a segunda.
+    const found = firstPreUpdateBackup(folder, '1.4.0', key, pending.slice(1));
     assert.equal(found?.file, join(folder, 'vl-estoque-antes-da-1.4.0-2026-12-04T12-00-00-000Z.vlbak'));
     assert.equal(found?.rows, 2);
-    assert.equal(firstPreUpdateBackup(folder, '1.5.0', key), null);
-    assert.equal(firstPreUpdateBackup(folder, '1.4.0', generateRecoveryKey()), null);
+    assert.equal(firstPreUpdateBackup(folder, '1.5.0', key, pending), null);
+    assert.equal(firstPreUpdateBackup(folder, '1.4.0', generateRecoveryKey(), pending), null);
+  });
+
+  it('não reaproveita o backup de antes de outra atualização com o mesmo número de versão (dados antigos)', () => {
+    const folder = join(dir, 'outra-atualizacao');
+    mkdirSync(folder, { recursive: true });
+    const key = generateRecoveryKey();
+    // Loja piloto: os backups de antes da instalação da 1.4.0 do piloto (um feito por uma versão que não
+    // anotava as atualizações pendentes). São de antes do piloto: não têm as vendas dele.
+    writeBackup(folder, key, 'vl-estoque-antes-da-1.4.0-2026-12-01T10-00-00-000Z.vlbak', [{ id: 1 }]);
+    writeBackup(folder, key, 'vl-estoque-antes-da-1.4.0-2026-12-02T10-00-00-000Z.vlbak', [{ id: 1 }], ['20261204130000_venda_impressao_digital']);
+
+    // A 1.4.0 corrigida traz outra atualização do banco: precisa de um backup novo, com os dados de agora.
+    assert.equal(firstPreUpdateBackup(folder, '1.4.0', key, ['20261205120000_turno_por_aparelho']), null);
+    // A atualização do piloto interrompida no meio continua retomando pelo backup dela.
+    assert.equal(
+      firstPreUpdateBackup(folder, '1.4.0', key, ['20261204130000_venda_impressao_digital'])?.file,
+      join(folder, 'vl-estoque-antes-da-1.4.0-2026-12-02T10-00-00-000Z.vlbak'),
+    );
   });
 });
 

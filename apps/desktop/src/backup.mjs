@@ -183,12 +183,16 @@ export function readBackup(file, recoveryKey) {
 }
 
 /**
- * Backup de antes da atualização para esta versão já feito numa abertura anterior que não terminou de
- * atualizar (a migration falhou no meio). O mais antigo que abre com a chave é o de antes de qualquer
- * mudança: é ele que vale, e não um novo, que já pegaria o banco meio atualizado. null se não houver.
+ * Backup de antes desta mesma atualização já feito numa abertura anterior que não terminou de atualizar
+ * (a migration falhou no meio). O mais antigo que abre com a chave é o de antes de qualquer mudança: é ele
+ * que vale, e não um novo, que já pegaria o banco meio atualizado. null se não houver.
+ * "Mesma atualização": o que ainda falta aplicar (`pending`) já faltava quando o backup foi feito. Um
+ * backup de antes de outra atualização com o mesmo número de versão (instalador corrigido com outra
+ * atualização do banco), ou de uma versão que não anotava isso, tem dados mais antigos que os de agora:
+ * não serve, e quem chama faz um novo.
  */
-export function firstPreUpdateBackup(dir, version, recoveryKey) {
-  if (!dir || !existsSync(dir)) return null;
+export function firstPreUpdateBackup(dir, version, recoveryKey, pending) {
+  if (!dir || !existsSync(dir) || !pending?.length) return null;
   const prefix = `vl-estoque-antes-da-${version}-`;
   const names = readdirSync(dir)
     .filter((name) => name.startsWith(prefix) && PRE_UPDATE_PATTERN.test(name))
@@ -196,7 +200,9 @@ export function firstPreUpdateBackup(dir, version, recoveryKey) {
   for (const name of names) {
     const file = join(dir, name);
     try {
-      const { tables } = readBackup(file, recoveryKey);
+      const { tables, pendingMigrations } = readBackup(file, recoveryKey);
+      const before = new Set(Array.isArray(pendingMigrations) ? pendingMigrations : []);
+      if (!pending.every((migration) => before.has(migration))) continue; // backup de antes de outra atualização
       return { file, tables: Object.keys(tables).length, rows: Object.values(tables).reduce((sum, rows) => sum + rows.length, 0), reused: true };
     } catch {
       // arquivo que não abre (gravação interrompida, outra chave): procura o seguinte
@@ -254,8 +260,8 @@ export function createBackupService({ connection, log }) {
   }
 
   /** Grava num temporário e renomeia: o Drive nunca sincroniza um arquivo pela metade. */
-  function writeBackupFile(target, data, recoveryKey) {
-    const payload = { format: FORMAT_VERSION, app: 'vl-estoque', createdAt: new Date().toISOString(), tables: data };
+  function writeBackupFile(target, data, recoveryKey, meta = {}) {
+    const payload = { format: FORMAT_VERSION, app: 'vl-estoque', createdAt: new Date().toISOString(), ...meta, tables: data };
     writeFileSync(`${target}.tmp`, encryptBackup(gzipSync(JSON.stringify(payload)), recoveryKey));
     renameSync(`${target}.tmp`, target);
   }
@@ -290,15 +296,16 @@ export function createBackupService({ connection, log }) {
   /**
    * Backup conferido, feito antes de atualizar o banco: grava, abre o arquivo de volta com a chave e
    * compara, tabela por tabela, o conteúdo com o que foi lido do banco. Se não conferir, o arquivo não
-   * protege nada e quem chama não atualiza. Ficam os últimos KEEP_PRE_UPDATE nesta pasta.
+   * protege nada e quem chama não atualiza. Ficam os últimos KEEP_PRE_UPDATE nesta pasta. `meta` vai junto
+   * no arquivo (ex.: as atualizações do banco que faltavam, para retomar só a mesma atualização).
    */
-  async function verifiedBackup(dir, recoveryKey, fileName) {
+  async function verifiedBackup(dir, recoveryKey, fileName, meta = {}) {
     if (!recoveryKey) throw new Error('Backup sem chave de recuperação');
     const startedAt = Date.now();
     const data = await readAll();
     mkdirSync(dir, { recursive: true });
     const target = join(dir, fileName);
-    writeBackupFile(target, data, recoveryKey);
+    writeBackupFile(target, data, recoveryKey, meta);
 
     const saved = readBackup(target, recoveryKey).tables;
     const tables = Object.keys(data);
