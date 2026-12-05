@@ -16,6 +16,8 @@ concurrency:
 
 permissions:
   contents: read
+  # Baixar o instalador da 1.4.0 do piloto (artefato de outra execução) para homologar a atualização por cima dele.
+  actions: read
 
 env:
   NODE_VERSION: 24
@@ -105,7 +107,7 @@ jobs:
           retention-days: 7
 
   windows:
-    name: 'Windows (instalador homologado: instalação nova, atualização da 1.3.1 e restauração)'
+    name: 'Windows (instalador homologado: instalação nova, atualização da 1.3.1 e do piloto 1.4.0, restauração)'
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -125,6 +127,40 @@ jobs:
       # Homologação do instalador: o MESMO arquivo que fica guardado como artefato é instalado e testado.
       - name: Gerar o instalador
         run: npm run dist -w @vl/desktop
+      # Loja do piloto: o MESMO instalador da 1.4.0 que foi para a loja (hash conferido), instalado e usado
+      # pelo próprio programa (vendas, suprimento, um caixa fechado e outro aberto). O instalador novo vai por cima.
+      - name: Loja na 1.4.0 do piloto (instalador da loja, com vendas, caixa aberto e backups)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PILOT_RUN_ID: '47370965501'
+          PILOT_SHA256: b2e52db8682cc347d2e9188736dea65c150cef4d8e3fbc60143baeb2aa61de03
+        run: |
+          . apps/desktop/scripts/ci-verificar.ps1
+          $download = Join-Path $env:RUNNER_TEMP 'instalador-piloto'
+          gh run download $env:PILOT_RUN_ID -R '${{ github.repository }}' -n instalador-windows -D $download
+          if ($LASTEXITCODE -ne 0) { throw "Não foi possível baixar o instalador do piloto (execução $env:PILOT_RUN_ID)" }
+          $setup = @(Get-ChildItem $download -Filter 'VL-Estoque-Setup-*.exe')[0].FullName
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:PILOT_SHA256) { throw "Instalador do piloto com SHA-256 $hash (esperado $env:PILOT_SHA256)" }
+          Write-Host "Instalador do piloto: $(Split-Path $setup -Leaf) SHA-256 $hash"
+          $dir = Join-Path $env:RUNNER_TEMP 'vl-estoque-app'
+          $install = Start-Process -FilePath $setup -ArgumentList '/S', "/D=$dir" -PassThru
+          $null = $install.Handle
+          if (-not $install.WaitForExit(600000)) { $install.Kill(); throw 'O instalador do piloto não terminou em 10 minutos' }
+          if ($install.ExitCode -ne 0) { throw "O instalador do piloto terminou com código $($install.ExitCode)" }
+          Get-Process 'VL Estoque' -ErrorAction SilentlyContinue | Stop-Process -Force
+          $env:APP_EXE = Join-Path $dir 'VL Estoque.exe'
+          # A loja passou da 1.3.1 para a 1.4.0 do piloto (com o backup de antes dela) e trabalhou nela.
+          $root = Join-Path $env:RUNNER_TEMP 'loja-piloto'
+          $before = Join-Path $env:RUNNER_TEMP 'loja-piloto-1.3.1.json'
+          node apps/desktop/scripts/loja-1.3.1.mjs --data-root (Join-Path $root 'VLEstoque') --expected $before
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $report = Invoke-Verificacao -Name 'piloto-instalado' -Root $root -Login 'dona:Senha-da-Loja-131'
+          node apps/desktop/scripts/verificar-atualizacao.mjs --report $report --expected $before
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          node apps/desktop/scripts/loja-piloto.mjs --data-root (Join-Path $root 'VLEstoque') --app-dir $dir --login 'dona:Senha-da-Loja-131' --pin 731731 --expected (Join-Path $env:RUNNER_TEMP 'loja-piloto-esperado.json')
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Instalar o instalador gerado (instalação silenciosa)
         shell: pwsh
         run: |
@@ -192,6 +228,21 @@ jobs:
           Get-Process 'VL Estoque' -ErrorAction SilentlyContinue | Stop-Process -Force
           $report = Invoke-Verificacao -Name 'reinstalada' -Root (Join-Path $env:RUNNER_TEMP 'loja-1.3.1')
           node apps/desktop/scripts/verificar-atualizacao.mjs --report $report --expected (Join-Path $env:RUNNER_TEMP 'loja-1.3.1-esperado.json') --no-update
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Atualização da loja do piloto (1.4.0 do piloto para esta versão, com o caixa aberto)
+        shell: pwsh
+        run: |
+          . apps/desktop/scripts/ci-verificar.ps1
+          $root = Join-Path $env:RUNNER_TEMP 'loja-piloto'
+          $expected = Join-Path $env:RUNNER_TEMP 'loja-piloto-esperado.json'
+          # Backup novo, com as vendas do piloto (não o de antes do piloto), e os dados da loja intactos.
+          $report = Invoke-Verificacao -Name 'loja-piloto' -Root $root
+          node apps/desktop/scripts/verificar-atualizacao.mjs --report $report --expected $expected
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # Esse backup volta a loja exatamente como estava no piloto, e a dona entra com a senha de sempre.
+          $backup = (Get-Content $report -Raw | ConvertFrom-Json).preUpdateBackup.file
+          $restored = Invoke-Verificacao -Name 'loja-piloto-restaurada' -Root $root -ExtraArgs "--smoke-restore=$backup" -Login 'dona:Senha-da-Loja-131'
+          node apps/desktop/scripts/verificar-atualizacao.mjs --report $restored --expected $expected --restored $backup
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Relatórios e logs da homologação
         if: always()

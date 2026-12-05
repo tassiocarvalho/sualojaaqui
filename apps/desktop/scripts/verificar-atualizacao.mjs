@@ -2,8 +2,9 @@
  * Confere o relatório da verificação do app instalado ("V&L Estoque.exe" --smoke-test, ver src/smoke.mjs):
  *
  *   --clean               instalação nova: banco criado do zero, sem backup de atualização, admin e formas de pagamento
- *   --expected <arquivo>  atualização de uma loja (loja-1.3.1.mjs): backup conferido feito ANTES de mexer no
- *                         banco, todas as atualizações aplicadas e os dados da loja iguais aos de antes
+ *   --expected <arquivo>  atualização de uma loja (loja-1.3.1.mjs ou loja-piloto.mjs): backup conferido feito ANTES
+ *                         de mexer no banco (na loja do piloto, novo: não o de antes do piloto), todas as
+ *                         atualizações aplicadas e os dados da loja iguais aos de antes
  *   --no-update           abertura seguinte, já atualizada: nada a aplicar e nenhum backup de atualização
  *   --restored <arquivo>  restauração desse backup pelo suporte: dados iguais aos esperados, dados anteriores guardados
  *                         num backup conferido, login do usuário da loja e auditoria íntegra
@@ -61,6 +62,12 @@ if (values.clean) {
     const backup = report.preUpdateBackup;
     check(Boolean(backup?.file) && existsSync(backup.file), `backup de antes da atualização não encontrado: ${backup?.file}`);
     check(backup?.tables > 0 && backup?.rows > 0, `backup de antes da atualização vazio: ${JSON.stringify(backup)}`);
+    // Loja que já estava numa versão anterior com o mesmo número (piloto): o backup é novo, com os dados de
+    // agora, e não o de antes do piloto reaproveitado; os backups que a loja já tinha continuam lá.
+    if (expected.pilotBackups) {
+      check(backup?.reused !== true && !expected.pilotBackups.includes(backup?.file), `reaproveitou um backup antigo da loja: ${backup?.file}`);
+      for (const old of expected.pilotBackups) check(existsSync(old), `backup que a loja já tinha sumiu: ${old}`);
+    }
   }
   for (const field of ['users', 'products', 'stockMovements', 'purchaseRequests', 'sales']) {
     check(isDeepStrictEqual(report.data?.[field], expected[field]), `${field}: esperado ${JSON.stringify(expected[field])}, encontrado ${JSON.stringify(report.data?.[field])}`);

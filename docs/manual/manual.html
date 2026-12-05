@@ -237,7 +237,7 @@ npm.cmd run setup</pre>
   <table>
     <thead><tr><th style="width:24%">Perfil</th><th>O que pode fazer</th></tr></thead>
     <tr><td><b>Operador de caixa</b></td><td>Abre e fecha o caixa, vende (inclusive com vale-troca e no fiado, dentro do limite do cliente), recebe fiado, consulta vales, cadastra clientes, consulta produtos e reimprime comprovantes do turno. Entra direto na frente de caixa.</td></tr>
-    <tr><td><b>Gerente</b></td><td>Tudo do operador, mais: descontos sem limite, cancelamento de vendas, <b>trocas e devoluções</b>, liberar fiado acima do limite ou de cliente em atraso, sangria e suprimento, <b>autorizar</b> essas ações para o operador com o próprio PIN, relatórios de vendas e caixas, consulta das notas de entrada, <b>financeiro</b> (contas a pagar, fiado, fluxo de caixa e resultado), exportar e apagar dados de clientes (LGPD).</td></tr>
+    <tr><td><b>Gerente</b></td><td>Tudo do operador, mais: descontos sem limite, cancelamento de vendas, <b>trocas e devoluções</b>, liberar fiado acima do limite ou de cliente em atraso, sangria e suprimento, transferir o turno de um caixa para outro computador, <b>autorizar</b> essas ações para o operador com o próprio PIN, relatórios de vendas e caixas, consulta das notas de entrada, <b>financeiro</b> (contas a pagar, fiado, fluxo de caixa e resultado), exportar e apagar dados de clientes (LGPD).</td></tr>
     <tr><td><b>Estoquista</b></td><td>Cadastra produtos, preços e kits, importa planilhas, registra entradas e saídas, cadastra fornecedores, lança notas de entrada (inclusive pelo XML), solicitações de pedido e relatórios de estoque.</td></tr>
     <tr><td><b>Administrador</b></td><td>Acesso total: usuários, configurações, ajustes de estoque, lixeira e auditoria.</td></tr>
   </table>
@@ -459,7 +459,7 @@ npm.cmd run setup</pre>
 
   <h3>9.1 Abrir o caixa</h3>
   <ol class="steps">
-    <li>Confira o nome do <b>terminal</b> (ex.: <i>Caixa 01</i>). Cada computador de caixa tem um nome diferente, que fica salvo nele.</li>
+    <li>Confira o nome do <b>terminal</b> (ex.: <i>Caixa 01</i>). Cada computador de caixa tem um nome diferente, que fica salvo nele. O turno fica com o computador que o abriu: só nele são feitos a sangria, o suprimento e o fechamento (veja 9.11).</li>
     <li>Conte o dinheiro de troco colocado na gaveta e digite em <span class="ui">Troco inicial</span>.</li>
     <li>Clique em <span class="ui">Abrir caixa</span>. A abertura precisa de conexão com o computador principal.</li>
   </ol>
@@ -535,6 +535,7 @@ npm.cmd run setup</pre>
 
   <h3>9.7 Sangria e suprimento (<kbd>F6</kbd>)</h3>
   <p><b>Sangria</b> é retirar dinheiro da gaveta; <b>suprimento</b>, colocar. A justificativa é obrigatória, o operador precisa da autorização de um gerente e sai um comprovante para assinatura. A sangria não pode passar do dinheiro esperado na gaveta.</p>
+  <p>Se a resposta do servidor não chegar (rede caiu no meio), o lançamento fica na tela como <i>“sem confirmação do servidor”</i>: use <span class="ui">Enviar de novo</span> (se já tinha entrado, não entra duas vezes) ou <span class="ui">Desistir deste lançamento</span>. Enquanto houver um lançamento assim, o caixa não fecha.</p>
   <figure class="half"><img src="img/caixa-sangria.png" alt=""><figcaption>Sangria para o cofre</figcaption></figure>
 
   <h3>9.8 Reimprimir e cancelar vendas (<kbd>F7</kbd>)</h3>
@@ -585,6 +586,16 @@ npm.cmd run setup</pre>
   </ol>
   <p class="formula" style="display:block;margin-bottom:3mm">Dinheiro esperado = troco inicial + suprimentos − sangrias + vendas em dinheiro + fiado recebido em dinheiro − devoluções em dinheiro</p>
   <figure class="half"><img src="img/fechamento-caixa.png" alt=""><figcaption>Fechamento com vendas, recebimentos de fiado e devoluções</figcaption></figure>
+
+  <h4>Turno aberto em outro computador</h4>
+  <p>Se outro computador usa o mesmo nome de terminal, ele vê o turno, mas aparece <i>“Este turno está aberto em outro aparelho”</i>: a sangria, o suprimento e o fechamento ficam com o computador que abriu o turno, porque só ele sabe de um lançamento que ficou sem confirmação do servidor. As vendas continuam normais.</p>
+  <p>Se aquele computador travou, quebrou ou ficou sem rede, clique em <span class="ui">Transferir para este aparelho</span>:</p>
+  <ol class="steps">
+    <li>Conte o dinheiro da gaveta e digite em <span class="ui">Dinheiro contado na gaveta</span>. O sistema mostra se confere, falta ou sobra em relação ao esperado.</li>
+    <li>Um gerente autoriza com usuário e PIN (o gerente que está no caixa não precisa).</li>
+    <li>O turno passa para este computador, que lança sangria e suprimento e fecha. O que o computador anterior ainda tinha sem confirmação é recusado: nada entra duas vezes na gaveta. Se a contagem mostrou sobra ou falta por causa de um lançamento que não chegou, lance-o aqui.</li>
+  </ol>
+  <p>A transferência e a diferença contada ficam no fechamento e na auditoria. Computadores com nomes de terminal diferentes (gavetas diferentes) não interferem entre si.</p>
 
   <h3>9.12 Tabela de atalhos</h3>
   <table>
@@ -879,6 +890,7 @@ npm.cmd run setup</pre>
     <li><span class="ui">Enviar agora</span> (ou <span class="ui">Tentar enviar de novo</span>) envia na hora, inclusive o que tinha dado erro antes.</li>
     <li>Se o <b>login venceu</b>, nada se perde: as vendas esperam e são enviadas depois que você entra de novo.</li>
     <li>Se o servidor <b>recusou</b> um registro, ele aparece em vermelho com o <b>motivo</b> (ex.: caixa já fechado). Corrija a causa e reenvie, ou use o botão de lixeira para <b>descartar</b>. Descartar apaga o registro do aparelho e não pode ser desfeito: confira antes se a venda não precisa ser lançada de novo.</li>
+    <li>Venda que aconteceu e foi paga, mas foi recusada: use <span class="ui">Registrar com o gerente</span>. Se for um <b>kit</b> cuja composição não pode ser confirmada (o kit mudou, ou virou produto simples perto da hora da venda), abre <i>“Conferir os itens do kit”</i>: o gerente escolhe o que de fato saiu do balcão (uma das composições do kit, ajustando as quantidades, ou <i>“O próprio produto”</i>, se hoje ele é produto simples). Só o que ele validar sai do estoque.</li>
   </ul>
   <div class="warn"><b>Precisa de conexão</b>Abrir e fechar o caixa, sangria e suprimento, cancelar vendas, autorização do gerente para descontos acima do limite, cadastro de cliente novo, <b>pagamento com vale-troca ou no fiado</b>, troca/devolução, recebimento de fiado e consulta de vale. O fechamento fica bloqueado enquanto houver vendas offline não enviadas.</div>
 </section>
@@ -897,7 +909,8 @@ npm.cmd run setup</pre>
     <tr><td>“O preço de X mudou”</td><td>Remova o item (<kbd>Del</kbd>) e bipe de novo.</td></tr>
     <tr><td>A forma de pagamento está apagada no caixa</td><td>Ela exige cliente: identifique-o com <kbd>Ins</kbd>.</td></tr>
     <tr><td>Desconto pede autorização</td><td>Passou do limite do operador: um gerente digita usuário e PIN.</td></tr>
-    <tr><td>Não consigo fechar o caixa</td><td>Há vendas offline pendentes: verifique a conexão e clique em “aguardando envio” no rodapé.</td></tr>
+    <tr><td>Não consigo fechar o caixa</td><td>Há vendas offline pendentes: verifique a conexão e clique em “aguardando envio” no rodapé. Se há sangria ou suprimento <i>sem confirmação</i>, clique em <span class="ui">Resolver agora</span>.</td></tr>
+    <tr><td>“Este turno está aberto em outro aparelho”</td><td>Feche no computador que abriu o turno. Se ele não está disponível, use <span class="ui">Transferir para este aparelho</span>, com a gaveta contada e um gerente (capítulo 9.11).</td></tr>
     <tr><td>“1 venda aguardando envio (1 com erro)”</td><td>Clique em <span class="ui">ver o motivo</span>. Se foi login vencido ou o servidor fora do ar, clique em <span class="ui">Enviar agora</span>; nas outras recusas, resolva a causa e reenvie, ou descarte (capítulo 20).</td></tr>
     <tr><td>Diferença no fechamento</td><td>Confira sangrias, suprimentos, trocos e se alguma venda foi lançada na forma errada (relatório do caixa).</td></tr>
     <tr><td>O comprovante sai cortado</td><td>Na janela de impressão, <i>Margens: nenhuma</i> e o papel da bobina.</td></tr>

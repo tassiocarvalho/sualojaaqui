@@ -93,8 +93,9 @@ A segunda fase (clientes, troca/devolução, vale-troca, fiado, compras com nota
 | 👤 **Clientes** | Cadastro com CPF/CNPJ validado, histórico de compras, limite e extrato do fiado e LGPD (consentimento, exportação e exclusão dos dados). No caixa: tecla **Ins** para identificar o cliente ou só o CPF na nota |
 | 💳 **Formas de pagamento** | Configuráveis: dinheiro, PIX, cartões, vale-alimentação/refeição, vale-troca, fiado, cheque e outras, com regras de troco, exigência de cliente, taxa e prazo de recebimento |
 | 💵 **Caixa** | Abertura com troco inicial, sangria, suprimento, leitura parcial e fechamento com conferência (com recebimentos de fiado e devoluções em dinheiro) |
+| 🖥️ **Turno por aparelho** | O turno fica com o computador que o abriu: sangria, suprimento e fechamento só nele, conferido pelo servidor. Se ele travar, outro computador assume com **transferência**: gaveta contada e autorização do gerente, com a diferença registrada |
 | 🛡️ **Autorização do supervisor** | Desconto acima do limite, cancelamento, sangria, devolução e fiado fora do limite pedem usuário + PIN de um gerente |
-| 📴 **Venda offline** | Sem internet (ou com o servidor fora do ar) o caixa continua vendendo, e as vendas sobem sozinhas quando a conexão volta. A tela **Aguardando envio** mostra o que está na fila, o motivo de cada erro e permite reenviar ou descartar |
+| 📴 **Venda offline** | Sem internet (ou com o servidor fora do ar) o caixa continua vendendo, e as vendas sobem sozinhas quando a conexão volta. A tela **Aguardando envio** mostra o que está na fila, o motivo de cada erro e permite reenviar, descartar ou **registrar com o gerente** (no kit que mudou ou virou produto simples, ele confere os itens que saíram antes de o estoque mexer) |
 | 🧾 **Comprovantes** | Venda (no fiado, com parcelas e assinatura), orçamento, sangria, fechamento, devolução, vale-troca e recebimento: bobina de 80/58 mm, A4 ou PDF, com 2ª via |
 | 📈 **Vendas** | Relatório por período: total, ticket médio, descontos, devoluções, margem bruta, formas de pagamento, operadores e produtos mais vendidos. Exporta CSV |
 | 🚚 **Fornecedores** | Cadastro com CNPJ validado, prazo de entrega e condição de pagamento; produtos fornecidos com código no fornecedor, conversão, último custo e fornecedor preferido |
@@ -359,6 +360,9 @@ flowchart LR
 | **Venda e baixa de estoque na mesma transação** | Ou grava a venda com todas as baixas, ou não grava nada |
 | **ID da venda gerado no caixa (idempotência)** | A sincronização offline e um duplo clique não duplicam vendas nem baixas |
 | **Um caixa aberto por terminal (índice único no banco)** | Nem dois cliques simultâneos abrem dois turnos no mesmo terminal |
+| **Turno ligado ao aparelho (X-Device-Id)** | Uma sangria sem confirmação só existe no aparelho que a lançou; por isso só ele fecha o turno. A regra é conferida no servidor com o caixa travado, e a transferência é idempotente pelo id gerado no aparelho |
+| **Histórico de composição dos kits** | A venda offline antiga (sem a composição) baixa os itens que o kit tinha na data; na dúvida, nada se move até o gerente validar |
+| **Backup conferido antes de cada atualização do banco** | Gravado, aberto de volta e comparado antes de migrar; só é reaproveitado numa retomada da mesma atualização |
 | **Autorização do supervisor por token** | O gerente libera uma ação com o PIN sem trocar de sessão. O token vale só para aquele operador e aquela ação (e para aquela venda, no desconto) |
 | **Livro de movimentações imutável** | Cada entrada e saída é um registro com o saldo resultante, auditável |
 | **Domínio puro** (`sale-calculator`, `cash-summary`, `post-sale`, `cash-flow`, `costing`, `nfe-xml`, `product-import`, `scale`, `escpos`, `replenishment`) | Mudar uma regra é mudar uma função testada, sem tocar em banco ou tela |
