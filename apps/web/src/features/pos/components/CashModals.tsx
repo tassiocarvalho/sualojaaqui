@@ -106,7 +106,8 @@ export type CashMovementResult = CashMovement & { terminal: string; duplicated?:
 export type CashTransferResult = CashTransfer & { sessionId: string; terminal: string; duplicated: boolean };
 
 /**
- * O turno está com outro aparelho: sangria, suprimento e fechamento são feitos nele (o que ficou sem
+ * O turno está com outro aparelho: o que mexe no dinheiro da gaveta (sangria, suprimento, devolução e
+ * recebimento de fiado em dinheiro) e o fechamento são feitos nele (o que ficou sem
  * confirmação do servidor só ele sabe). Aqui, só depois de transferir o turno para este aparelho.
  */
 function OtherDeviceNotice({ action, onTransfer }: { action: string; onTransfer: () => void }) {
@@ -595,7 +596,10 @@ export function TransferCashModal({
     } catch (e) {
       if (e instanceof ApiError && e.code === 'CASH_CHANGED') {
         // Entrou um lançamento enquanto a gaveta era contada: o resumo é atualizado e ela é contada de novo.
+        // O servidor confere o reenvio antes do esperado: se recusou assim, a transferência não foi gravada,
+        // e a nova contagem vai com outro id e com o campo liberado.
         setTransferId(uuid());
+        setUnconfirmed(false);
         setCounted('');
         void refetch();
         setError(e.message);

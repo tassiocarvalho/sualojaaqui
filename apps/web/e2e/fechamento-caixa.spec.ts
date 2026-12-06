@@ -1,6 +1,6 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { USERS } from './global-setup';
-import { closeOpenedContexts, count, newComputer, openPos, query, registerMovement } from './support';
+import { closeOpenedContexts, count, newComputer, openPos, query, registerMovement, sell } from './support';
 
 /**
  * Fechamento do caixa com uma sangria ou um suprimento sem confirmação do servidor (o envio caiu).
@@ -181,6 +181,145 @@ for (const [lostResponse, terminal] of [
     expect([Number(transferRow.countedCash), Number(transferRow.difference)]).toEqual([55, 0]);
   });
 }
+
+test('transferência sem resposta e a gaveta mudou antes do reenvio: o campo volta a aceitar a nova contagem', async ({ browser }) => {
+  const terminal = 'CX-TRANSF-REENVIO';
+  const a = await openPos(await newComputer(browser, { user: USERS.admin, terminal }));
+  const { id: sessionId } = await session(terminal);
+  const b = await openPos(await newComputer(browser, { user: USERS.admin, terminal }));
+  await b.getByRole('button', { name: 'Transferir para este aparelho' }).click();
+  const transfer = b.getByRole('dialog', { name: 'Transferir o turno para este aparelho' });
+  const counted = transfer.getByLabel('Dinheiro contado na gaveta');
+  await counted.fill('50,00');
+
+  // O envio cai sem resposta: a contagem fica presa até saber se a transferência foi gravada.
+  await b.route('**/api/cash/*/transfer', (route) => route.abort('failed'));
+  await transfer.getByRole('button', { name: 'Transferir para este aparelho' }).click();
+  await expect(transfer.getByText(/pode já ter sido registrada/i)).toBeVisible();
+  await expect(counted).not.toBeEditable();
+  await b.unrouteAll({ behavior: 'ignoreErrors' });
+
+  // Antes do reenvio, o aparelho A lança um suprimento: o esperado passa a R$ 55,00.
+  await registerMovement(a, 'SUPPLY', '5,00', 'Troco do banco');
+  await expect(a.getByText(/suprimento de R\$\s?5,00 registrado/i)).toBeVisible();
+  await transfer.getByRole('button', { name: 'Enviar de novo' }).click();
+  await expect(transfer.getByText(/mudou enquanto ela era contada/i)).toBeVisible();
+
+  // A transferência não foi gravada: a gaveta é contada de novo, no mesmo diálogo.
+  await expect(counted).toBeEditable();
+  await expect(transfer.getByText(/R\$\s?55,00/).first()).toBeVisible();
+  await counted.fill('55,00');
+  await transfer.getByRole('button', { name: 'Transferir para este aparelho' }).click();
+  await expect(b.getByText(/turno transferido para este aparelho/i)).toBeVisible();
+
+  const transfers = await query<{ countedCash: string; difference: string }>('SELECT "countedCash", difference FROM cash_transfers WHERE "sessionId" = $1', [sessionId]);
+  expect(transfers.map((t) => [Number(t.countedCash), Number(t.difference)])).toEqual([[55, 0]]);
+  const deviceB = await b.evaluate(() => localStorage.getItem('pdv:device'));
+  expect((await query<{ deviceId: string }>('SELECT "deviceId" FROM cash_sessions WHERE id = $1', [sessionId]))[0].deviceId).toBe(deviceB);
+});
+
+test('turno em outro aparelho: devolução e recebimento de fiado em dinheiro só no aparelho com o turno, e a gaveta não muda', async ({ browser }) => {
+  const terminal = 'CX-POSVENDA-OUTRO';
+  const a = await openPos(await newComputer(browser, { user: USERS.admin, terminal }));
+  await sell(a);
+  const done = a.getByRole('dialog', { name: 'Venda concluída' });
+  await expect(done.getByText(/Venda nº/)).toBeVisible();
+  await done.getByRole('button', { name: /Nova venda/ }).click();
+  const { id: sessionId } = await session(terminal);
+  const [{ number }] = await query<{ number: number }>('SELECT number FROM sales WHERE "sessionId" = $1', [sessionId]);
+
+  // F11 no navegador de teste é a tela cheia: o atalho vai pelo botão da tela.
+  const moreActions = async (page: Page, action: RegExp) => {
+    await page.getByRole('button', { name: /Troca, fiado e vale/ }).click();
+    await page.getByRole('dialog', { name: 'Outras operações' }).getByRole('button', { name: action }).click();
+  };
+  const openReturn = async (page: Page) => {
+    await moreActions(page, /Troca \/ devolução/);
+    const dialog = page.getByRole('dialog', { name: 'Troca / devolução' });
+    await dialog.getByLabel('Número da venda').fill(String(number));
+    await dialog.getByRole('button', { name: 'Buscar' }).click();
+    await expect(dialog.getByText(/Venda nº/)).toBeVisible();
+    return dialog;
+  };
+  const cashOption = (dialog: Locator) => dialog.getByRole('button', { name: /^Dinheiro/ });
+
+  // No aparelho com o turno, devolver em dinheiro é uma das opções.
+  const own = await openReturn(a);
+  await expect(cashOption(own)).toBeVisible();
+  await a.keyboard.press('Escape');
+
+  // No outro aparelho, não: a tela explica onde fazer, e a devolução sai em vale-troca.
+  const b = await openPos(await newComputer(browser, { user: USERS.admin, terminal }));
+  const other = await openReturn(b);
+  await expect(cashOption(other)).toHaveCount(0);
+  await expect(other.getByText(/em dinheiro só no aparelho com o turno/i)).toBeVisible();
+  await other.getByRole('button', { name: 'Tudo' }).click();
+  await other.getByLabel('Motivo').fill('Cliente desistiu');
+  await other.getByRole('button', { name: 'Confirmar devolução' }).click();
+  await expect(b.getByText(/Devolução nº/).first()).toBeVisible();
+
+  // Recebimento do fiado no outro aparelho: sem a opção de dinheiro.
+  const customer = `Cliente Fiado ${Date.now()}`;
+  const created = await b.evaluate(async (name) => {
+    const response = await fetch('/api/customers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+      body: JSON.stringify({ name }),
+    });
+    return response.status;
+  }, customer);
+  expect(created).toBe(201);
+  await moreActions(b, /Receber fiado/);
+  const receipt = b.getByRole('dialog', { name: 'Receber fiado' });
+  await receipt.getByLabel('Buscar cliente').fill(customer);
+  await receipt.getByRole('button', { name: new RegExp(customer) }).click();
+  await expect(receipt.getByText(/em dinheiro só no aparelho com o turno/i)).toBeVisible();
+  await expect(receipt.getByRole('button', { name: 'Dinheiro', exact: true })).toHaveCount(0);
+
+  // No banco: a devolução foi em vale, e o dinheiro esperado na gaveta segue o da venda.
+  const returns = await query<{ refundMethod: string }>('SELECT "refundMethod" FROM sale_returns WHERE "sessionId" = $1', [sessionId]);
+  expect(returns.map((r) => r.refundMethod)).toEqual(['STORE_CREDIT']);
+  const expectedCash = await a.evaluate(async (name) => {
+    const response = await fetch(`/api/cash/current?terminal=${encodeURIComponent(name)}`, {
+      headers: { 'X-Requested-With': 'XMLHttpRequest', 'X-Device-Id': localStorage.getItem('pdv:device') ?? '' },
+    });
+    return ((await response.json()) as { summary: { expectedCash: number } }).summary.expectedCash;
+  }, terminal);
+  expect(expectedCash).toBe(55.49);
+});
+
+test('troco do fiado só em dinheiro: num Pix com "Dá troco", a tela não pede o valor entregue', async ({ browser }) => {
+  // No fim da lista, para não mudar os atalhos das formas de pagamento dos outros testes.
+  const [pix] = await query<{ id: string }>(
+    `INSERT INTO payment_methods (id, name, kind, "allowsChange", position, "updatedAt") VALUES (gen_random_uuid(), 'Pix com troco', 'PIX', true, 99, now()) RETURNING id`,
+  );
+  try {
+    const page = await openPos(await newComputer(browser, { user: USERS.admin, terminal: 'CX-FIADO-TROCO' }));
+    const customer = `Cliente Troco ${Date.now()}`;
+    const created = await page.evaluate(async (name) => {
+      const response = await fetch('/api/customers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+        body: JSON.stringify({ name }),
+      });
+      return response.status;
+    }, customer);
+    expect(created).toBe(201);
+    await page.getByRole('button', { name: /Troca, fiado e vale/ }).click();
+    await page.getByRole('dialog', { name: 'Outras operações' }).getByRole('button', { name: /Receber fiado/ }).click();
+    const receipt = page.getByRole('dialog', { name: 'Receber fiado' });
+    await receipt.getByLabel('Buscar cliente').fill(customer);
+    await receipt.getByRole('button', { name: new RegExp(customer) }).click();
+
+    const given = receipt.getByLabel('Valor entregue (troco)');
+    await receipt.getByRole('button', { name: 'Dinheiro', exact: true }).click();
+    await expect(given).toBeVisible();
+    await receipt.getByRole('button', { name: 'Pix com troco', exact: true }).click();
+    await expect(given).toHaveCount(0);
+  } finally {
+    await query('DELETE FROM payment_methods WHERE id = $1', [pix.id]);
+  }
+});
 
 test('terminais diferentes (gavetas diferentes) em dois aparelhos: cada um lança e fecha o seu turno normalmente', async ({ browser }) => {
   const terminals = ['CX-GAVETA-A', 'CX-GAVETA-B'];

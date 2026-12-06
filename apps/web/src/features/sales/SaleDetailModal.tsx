@@ -34,11 +34,14 @@ export function SaleDetailModal({
   sale,
   onClose,
   returnSessionId,
+  returnDrawerElsewhere,
 }: {
   sale: Sale | null;
   onClose: () => void;
   /** Caixa aberto onde a devolução será feita (permite devolver em dinheiro). */
   returnSessionId?: string;
+  /** Esse caixa está com outro aparelho: devolução em dinheiro só nele. */
+  returnDrawerElsewhere?: boolean;
 }) {
   const queryClient = useQueryClient();
   const { printSale, printReturn, pdf } = usePrinter();
@@ -229,6 +232,7 @@ export function SaleDetailModal({
       open={returning}
       saleId={current.id}
       sessionId={returnSessionId}
+      drawerElsewhere={returnDrawerElsewhere}
       onClose={() => setReturning(false)}
       onDone={(saleReturn) => {
         setReturning(false);

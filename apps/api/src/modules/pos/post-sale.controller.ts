@@ -2,7 +2,7 @@ import { Body, Controller, Get, Headers, HttpCode, Param, ParseUUIDPipe, Post, Q
 import { Type } from 'class-transformer';
 import { IsInt, IsOptional, IsUUID, Min } from 'class-validator';
 import { AuthUser } from '../../common/auth/auth-user';
-import { ClientIp, CurrentUser, RequirePermissions } from '../../common/auth/decorators';
+import { ClientIp, CurrentUser, DeviceId, RequirePermissions } from '../../common/auth/decorators';
 import { Permission } from '../../common/auth/permissions';
 import { badRequest } from '../../common/errors';
 import {
@@ -56,8 +56,9 @@ export class ReturnsController {
     @CurrentUser() user: AuthUser,
     @Headers(SUPERVISOR_HEADER) token: string | undefined,
     @ClientIp() ip: string,
+    @DeviceId() deviceId: string | undefined,
   ) {
-    return this.returns.create(dto, user, token, ip);
+    return this.returns.create(dto, user, token, ip, deviceId);
   }
 
   @Get()
@@ -144,8 +145,8 @@ export class ReceivablesController {
   /** Recebimento do fiado no caixa. */
   @Post('receipts')
   @RequirePermissions(Permission.POS_SELL)
-  receive(@Body() dto: CreateReceiptDto, @CurrentUser() user: AuthUser, @ClientIp() ip: string) {
-    return this.receivables.receive(dto, user, ip);
+  receive(@Body() dto: CreateReceiptDto, @CurrentUser() user: AuthUser, @ClientIp() ip: string, @DeviceId() deviceId: string | undefined) {
+    return this.receivables.receive(dto, user, ip, deviceId);
   }
 
   @Get('receipts/:id')

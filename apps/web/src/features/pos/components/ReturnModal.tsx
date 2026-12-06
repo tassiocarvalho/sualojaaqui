@@ -24,6 +24,7 @@ interface Line {
 export function ReturnModal({
   open,
   sessionId,
+  drawerElsewhere = false,
   saleId,
   onClose,
   onDone,
@@ -31,6 +32,8 @@ export function ReturnModal({
   open: boolean;
   /** Caixa aberto (permite devolver em dinheiro). */
   sessionId?: string;
+  /** O turno desse caixa está com outro aparelho: o dinheiro da gaveta só sai por ele. */
+  drawerElsewhere?: boolean;
   /** Venda já escolhida (ex.: vinda do detalhe da venda). */
   saleId?: string;
   onClose: () => void;
@@ -45,6 +48,8 @@ export function ReturnModal({
   const [reason, setReason] = useState('');
   const [returnId, setReturnId] = useState(uuid);
   const [saving, setSaving] = useState(false);
+  /** Devolver em dinheiro: só com o caixa aberto e neste aparelho, que está com a gaveta. */
+  const cashHere = Boolean(sessionId) && !drawerElsewhere;
 
   const load = async (filter: { saleId?: string; number?: number }) => {
     setLoading(true);
@@ -52,7 +57,7 @@ export function ReturnModal({
       const data = await fetchReturnPreview(filter);
       setPreview(data);
       setLines(Object.fromEntries(data.items.map((i) => [i.saleItemId, { quantity: '', damaged: false }])));
-      setMethod(sessionId ? 'CASH' : data.refundOptions.original ? 'ORIGINAL' : 'STORE_CREDIT');
+      setMethod(cashHere ? 'CASH' : data.refundOptions.original ? 'ORIGINAL' : 'STORE_CREDIT');
       setReturnId(uuid());
     } catch (error) {
       toast.error(errorMessage(error));
@@ -70,6 +75,11 @@ export function ReturnModal({
     if (saleId) void load({ saleId });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- recarrega só ao abrir ou trocar de venda
   }, [open, saleId]);
+
+  // O turno passou para outro aparelho com a janela aberta: a devolução deixa de ser em dinheiro.
+  useEffect(() => {
+    if (!cashHere && method === 'CASH') setMethod(preview?.refundOptions.original ? 'ORIGINAL' : 'STORE_CREDIT');
+  }, [cashHere, method, preview]);
 
   const selected = preview
     ? preview.items
@@ -109,7 +119,7 @@ export function ReturnModal({
   const options: { value: RefundMethod; label: string; hint: string; show: boolean }[] = preview
     ? [
         { value: 'STORE_CREDIT', label: 'Vale-troca', hint: 'Crédito para usar numa compra (troca)', show: true },
-        { value: 'CASH', label: 'Dinheiro', hint: 'Sai da gaveta deste caixa', show: Boolean(sessionId) },
+        { value: 'CASH', label: 'Dinheiro', hint: 'Sai da gaveta deste caixa', show: cashHere },
         { value: 'ORIGINAL', label: 'Estorno na forma original', hint: preview.refundOptions.original ?? '', show: Boolean(preview.refundOptions.original) },
         { value: 'ACCOUNT', label: 'Abater do fiado', hint: preview.refundOptions.account ? `Em aberto nesta venda: ${formatMoney(preview.refundOptions.account)}` : '', show: preview.refundOptions.account !== null },
       ]
@@ -249,6 +259,11 @@ export function ReturnModal({
                 </button>
               ))}
           </div>
+          {sessionId && drawerElsewhere && (
+            <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900">
+              Este turno está com outro aparelho: devolução em dinheiro só no aparelho com o turno, que está com a gaveta.
+            </p>
+          )}
           {method === 'STORE_CREDIT' && sessionId && (
             <Switch checked={exchange} onChange={setExchange} label="Trocar agora por outros produtos" description="O vale entra sozinho como pagamento da próxima venda neste caixa." />
           )}

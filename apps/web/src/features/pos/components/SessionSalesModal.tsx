@@ -7,7 +7,18 @@ import { SaleDetailModal, saleNumberLabel, SaleStatusBadge } from '../../sales/S
 import { useSales } from '../api';
 
 /** Vendas do turno atual (F7): reimprimir comprovante ou cancelar uma venda. */
-export function SessionSalesModal({ open, sessionId, onClose }: { open: boolean; sessionId: string; onClose: () => void }) {
+export function SessionSalesModal({
+  open,
+  sessionId,
+  drawerElsewhere,
+  onClose,
+}: {
+  open: boolean;
+  sessionId: string;
+  /** O turno está com outro aparelho: devolução em dinheiro só nele. */
+  drawerElsewhere?: boolean;
+  onClose: () => void;
+}) {
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<Sale | null>(null);
   const { data, isLoading, isError, refetch } = useSales({ sessionId, page, pageSize: 10 }, open);
@@ -56,6 +67,7 @@ export function SessionSalesModal({ open, sessionId, onClose }: { open: boolean;
       <SaleDetailModal
         sale={selected}
         returnSessionId={sessionId}
+        returnDrawerElsewhere={drawerElsewhere}
         onClose={() => {
           setSelected(null);
           void refetch();

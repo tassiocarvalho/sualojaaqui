@@ -148,13 +148,20 @@ export class ReturnsService {
     };
   }
 
-  async create(dto: CreateReturnDto, user: AuthUser, token: string | undefined, ip: string) {
+  async create(dto: CreateReturnDto, user: AuthUser, token: string | undefined, ip: string, deviceId?: string) {
     const existing = await this.prisma.saleReturn.findUnique({ where: { id: dto.id }, include: returnInclude });
     if (existing) return toReturnView(existing);
 
     const sale = await this.prisma.sale.findUnique({ where: { id: dto.saleId }, include: saleForReturn });
     if (!sale) throw notFound('Venda');
     if (sale.status !== SaleStatus.COMPLETED) throw badRequest('Venda cancelada não pode ter devolução');
+    const session = dto.sessionId ? await this.prisma.cashSession.findUnique({ where: { id: dto.sessionId } }) : null;
+    if (dto.sessionId && (!session || session.status !== CashSessionStatus.OPEN)) {
+      throw new AppException(HttpStatus.CONFLICT, 'Este caixa já foi fechado', ErrorCode.CASH_CLOSED);
+    }
+    // Devolução em dinheiro tira da gaveta: só no aparelho com o turno (antes de pedir o supervisor).
+    const cashRefund = dto.refundMethod === RefundMethod.CASH;
+    if (cashRefund && session) this.cash.assertDrawerHolder(session.deviceId, deviceId);
 
     const settings = await this.settings.get();
     const days = this.daysSince(sale.occurredAt);
@@ -183,24 +190,16 @@ export class ReturnsService {
     } else {
       refundMethodName = 'Vale-troca';
     }
-    if (dto.sessionId) {
-      const session = await this.prisma.cashSession.findUnique({ where: { id: dto.sessionId } });
-      if (!session || session.status !== CashSessionStatus.OPEN) {
-        throw new AppException(HttpStatus.CONFLICT, 'Este caixa já foi fechado', ErrorCode.CASH_CLOSED);
-      }
-    }
-
     const note = `Devolução da venda nº ${sale.number}`;
     let result: { row: ReturnRow; created: boolean; link?: { seq: number; hash: string } };
     try {
       // Ordem das travas: caixa → venda → vale/parcelas → produtos (ver common/prisma/locks.ts).
       result = await transactionWithRetry(this.prisma, async (tx) => {
-        if (dto.sessionId) {
-          // Devolução em dinheiro trava o caixa de forma exclusiva: a conta da gaveta não muda no meio.
-          const mode = dto.refundMethod === RefundMethod.CASH ? 'exclusive' : 'share';
-          if ((await lockCashSession(tx, dto.sessionId, mode)) !== CashSessionStatus.OPEN) {
-            throw new AppException(HttpStatus.CONFLICT, 'Este caixa já foi fechado', ErrorCode.CASH_CLOSED);
-          }
+        if (session && cashRefund) {
+          // Em dinheiro, trava exclusiva: a conta da gaveta não muda no meio, e o turno segue com este aparelho.
+          await this.cash.lockDrawer(tx, session.id, session.deviceId, deviceId, 'exclusive');
+        } else if (session && (await lockCashSession(tx, session.id, 'share')) !== CashSessionStatus.OPEN) {
+          throw new AppException(HttpStatus.CONFLICT, 'Este caixa já foi fechado', ErrorCode.CASH_CLOSED);
         }
         // Com a venda travada, outra devolução ou um cancelamento da mesma venda esperam esta terminar.
         const saleStatus = await lockSale(tx, sale.id);

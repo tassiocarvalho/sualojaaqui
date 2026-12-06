@@ -72,6 +72,7 @@ export function MoreActionsModal({
 export function ReceiptModal({
   open,
   sessionId,
+  drawerElsewhere = false,
   methods,
   customer: initialCustomer,
   onClose,
@@ -79,6 +80,8 @@ export function ReceiptModal({
 }: {
   open: boolean;
   sessionId: string;
+  /** O turno está com outro aparelho: em dinheiro (entra na gaveta) só por ele. */
+  drawerElsewhere?: boolean;
   methods: PaymentMethod[];
   customer: { id: string; name: string } | null;
   onClose: () => void;
@@ -89,7 +92,7 @@ export function ReceiptModal({
   const deferred = useDeferredValue(term.trim());
   const customers = useCustomers({ search: deferred || undefined, status: 'active', pageSize: 8 }, open && !customer && deferred.length >= 2);
   const credit = useCustomerCredit(customer?.id, open);
-  const receivable = methods.filter((m) => m.kind !== 'STORE_CREDIT' && m.kind !== 'ON_ACCOUNT');
+  const receivable = methods.filter((m) => m.kind !== 'STORE_CREDIT' && m.kind !== 'ON_ACCOUNT' && !(drawerElsewhere && m.kind === 'CASH'));
   const [methodId, setMethodId] = useState('');
   const [amount, setAmount] = useState('');
   const [received, setReceived] = useState('');
@@ -114,8 +117,10 @@ export function ReceiptModal({
 
   const method = receivable.find((m) => m.id === methodId);
   const value = parseMoney(amount);
-  const given = received.trim() ? parseMoney(received) : value;
-  const change = method?.allowsChange && given > value ? Math.round((given - value) * 100) / 100 : 0;
+  /** Troco do fiado só em dinheiro (a API confere): nas outras formas o valor é exato, mesmo com "Dá troco". */
+  const givesChange = method?.kind === 'CASH' && method.allowsChange;
+  const given = givesChange && received.trim() ? parseMoney(received) : value;
+  const change = givesChange && given > value ? Math.round((given - value) * 100) / 100 : 0;
   const info = credit.data;
 
   const submit = async (event: FormEvent) => {
@@ -208,6 +213,11 @@ export function ReceiptModal({
                 </button>
               ))}
             </div>
+            {drawerElsewhere && (
+              <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                Este turno está com outro aparelho: recebimento em dinheiro só no aparelho com o turno, que está com a gaveta.
+              </p>
+            )}
           </div>
           <div className="flex flex-col gap-3 rounded-xl bg-slate-50 p-4">
             <div className="flex justify-between">
@@ -221,7 +231,7 @@ export function ReceiptModal({
               </div>
             )}
             <Field label="Valor a pagar">{(id) => <MoneyInput id={id} value={amount} onChange={(e) => setAmount(e.target.value)} autoFocus />}</Field>
-            {method?.allowsChange && (
+            {givesChange && (
               <Field label="Valor entregue (troco)">{(id) => <MoneyInput id={id} value={received} placeholder={amount} onChange={(e) => setReceived(e.target.value)} />}</Field>
             )}
             {change > 0 && (

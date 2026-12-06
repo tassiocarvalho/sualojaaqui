@@ -55,7 +55,7 @@ const cashOtherDevice = (deviceId?: string) =>
   new AppException(
     HttpStatus.CONFLICT,
     deviceId
-      ? 'Este turno está com outro aparelho: sangria, suprimento e fechamento são feitos nele. Para fazer aqui, transfira o turno para este aparelho (com um supervisor e a gaveta contada).'
+      ? 'Este turno está com outro aparelho: o que mexe no dinheiro da gaveta (sangria, suprimento, devolução e recebimento de fiado em dinheiro) e o fechamento são feitos nele. Para fazer aqui, transfira o turno para este aparelho (com um supervisor e a gaveta contada).'
       : 'Esta tela é de uma versão anterior do sistema e não identifica o aparelho. Atualize a página (F5) e tente de novo.',
     ErrorCode.CASH_OTHER_DEVICE,
   );
@@ -184,13 +184,7 @@ export class CashService {
           if (recorded) return { created: recorded, link: null, replay: true };
         }
         // Com o caixa travado, uma transferência do turno não passa no meio deste lançamento.
-        // Turno sem aparelho que este pedido vai assumir: trava exclusiva (como a sangria), para dois
-        // aparelhos não disputarem o mesmo turno com a trava compartilhada (o que daria impasse).
-        const claiming = session.deviceId === null && Boolean(deviceId);
-        const locked = await lockCashSessionRow(tx, sessionId, withdrawal || claiming ? 'exclusive' : 'share');
-        if (locked?.status !== CashSessionStatus.OPEN) throw cashClosed();
-        if (!heldBy(locked.deviceId, deviceId)) throw cashOtherDevice(deviceId);
-        if (locked.deviceId === null && deviceId && !(await this.claim(tx, sessionId, deviceId))) throw cashOtherDevice(deviceId);
+        await this.lockDrawer(tx, sessionId, session.deviceId, deviceId, withdrawal ? 'exclusive' : 'share');
         if (withdrawal) {
           const { expectedCash } = await this.summarize(session, tx);
           if (dto.amount > expectedCash) {
@@ -396,6 +390,28 @@ export class CashService {
       throw new AppException(HttpStatus.CONFLICT, 'Esta transferência já foi registrada com outros dados. Confira o turno do caixa.', ErrorCode.CONFLICT);
     }
     return { ...transferLine(recorded), sessionId, terminal: recorded.session.terminal, duplicated: true };
+  }
+
+  /**
+   * Dinheiro que entra ou sai da gaveta fora da venda (sangria, suprimento, devolução e recebimento do fiado
+   * em dinheiro) só no aparelho com o turno. Conferência antecipada, antes de pedir o supervisor; a que vale
+   * é a de `lockDrawer`, com o caixa travado.
+   */
+  assertDrawerHolder(holder: string | null, deviceId: string | undefined) {
+    if (!heldBy(holder, deviceId)) throw cashOtherDevice(deviceId);
+  }
+
+  /**
+   * Na transação: trava o caixa, confere que ele segue aberto e com este aparelho e, se o turno ainda não tem
+   * aparelho, fica com ele. Quem vai assumir o turno trava de forma exclusiva, para dois aparelhos não o
+   * disputarem com a trava compartilhada (o que daria impasse). `holder`: o aparelho lido antes da trava.
+   */
+  async lockDrawer(tx: Db, sessionId: string, holder: string | null, deviceId: string | undefined, mode: 'share' | 'exclusive') {
+    const claiming = holder === null && Boolean(deviceId);
+    const locked = await lockCashSessionRow(tx, sessionId, claiming ? 'exclusive' : mode);
+    if (locked?.status !== CashSessionStatus.OPEN) throw cashClosed();
+    if (!heldBy(locked.deviceId, deviceId)) throw cashOtherDevice(deviceId);
+    if (locked.deviceId === null && deviceId && !(await this.claim(tx, sessionId, deviceId))) throw cashOtherDevice(deviceId);
   }
 
   /** Turno sem aparelho (aberto antes desta regra): o primeiro aparelho que mexe na gaveta fica com ele. */

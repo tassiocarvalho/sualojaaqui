@@ -282,7 +282,7 @@ npm.cmd run setup</pre>
     <thead><tr><th style="width:32%">Opção</th><th>O que faz</th></tr></thead>
     <tr><td><b>Ordem</b> (setas ↑ ↓)</td><td>Ordem no caixa. As oito primeiras ativas ganham os atalhos <kbd>F1</kbd>–<kbd>F4</kbd> e <kbd>F6</kbd>–<kbd>F9</kbd> na tela de pagamento (<kbd>F5</kbd> confirma).</td></tr>
     <tr><td><b>Ativa</b></td><td>Desativada, não aparece no caixa; o histórico continua. Formas já usadas não podem ser excluídas, só desativadas.</td></tr>
-    <tr><td><b>Dá troco</b></td><td>Aceita valor maior que o devido (normalmente só o dinheiro). O troco sai sempre da gaveta.</td></tr>
+    <tr><td><b>Dá troco</b></td><td>Aceita valor maior que o devido na venda (normalmente só o dinheiro). O troco sai sempre da gaveta. No recebimento do fiado, só o dinheiro dá troco.</td></tr>
     <tr><td><b>Exige cliente</b></td><td>Só aceita a forma com o cliente da venda identificado (ex.: crediário).</td></tr>
     <tr><td><b>Taxa e prazo</b></td><td>Taxa da operadora (%) e dias para o dinheiro cair (ex.: crédito 3,49% em D+30, débito 1,39% em D+1). O <b>fluxo de caixa</b> coloca cada venda no cartão no dia em que o dinheiro cai, já sem a taxa, e o <b>resultado</b> do mês desconta as taxas (capítulo 15).</td></tr>
   </table>
@@ -459,7 +459,7 @@ npm.cmd run setup</pre>
 
   <h3>9.1 Abrir o caixa</h3>
   <ol class="steps">
-    <li>Confira o nome do <b>terminal</b> (ex.: <i>Caixa 01</i>). Cada computador de caixa tem um nome diferente, que fica salvo nele. O turno fica com o computador que o abriu: só nele são feitos a sangria, o suprimento e o fechamento (veja 9.11).</li>
+    <li>Confira o nome do <b>terminal</b> (ex.: <i>Caixa 01</i>). Cada computador de caixa tem um nome diferente, que fica salvo nele. O turno fica com o computador que o abriu: só nele são feitos a sangria, o suprimento, a devolução e o recebimento de fiado em dinheiro e o fechamento (veja 9.11).</li>
     <li>Conte o dinheiro de troco colocado na gaveta e digite em <span class="ui">Troco inicial</span>.</li>
     <li>Clique em <span class="ui">Abrir caixa</span>. A abertura precisa de conexão com o computador principal.</li>
   </ol>
@@ -570,7 +570,7 @@ npm.cmd run setup</pre>
   <p><b>2 — Receber fiado</b></p>
   <ol class="steps">
     <li>Busque o cliente. Aparecem as parcelas em aberto, com as vencidas destacadas.</li>
-    <li>Digite o <b>valor a pagar</b> (pode ser parcial) e escolha a forma: dinheiro, PIX, cartão etc. No dinheiro, informe o valor entregue para ver o troco.</li>
+    <li>Digite o <b>valor a pagar</b> (pode ser parcial) e escolha a forma: dinheiro, PIX, cartão etc. No dinheiro, informe o valor entregue para ver o troco. O fiado só dá troco em dinheiro: no PIX, no cartão e nas outras formas, receba o valor exato, mesmo que a forma esteja marcada como “Dá troco”.</li>
     <li>Clique em <span class="ui">Receber</span>. O valor abate <b>primeiro das parcelas mais antigas</b> e sai o comprovante de recebimento.</li>
   </ol>
   <figure class="half"><img src="img/recebimento-fiado.png" alt=""><figcaption>Recebimento de fiado com troco</figcaption></figure>
@@ -588,12 +588,12 @@ npm.cmd run setup</pre>
   <figure class="half"><img src="img/fechamento-caixa.png" alt=""><figcaption>Fechamento com vendas, recebimentos de fiado e devoluções</figcaption></figure>
 
   <h4>Turno aberto em outro computador</h4>
-  <p>Se outro computador usa o mesmo nome de terminal, ele vê o turno, mas aparece <i>“Este turno está aberto em outro aparelho”</i>: a sangria, o suprimento e o fechamento ficam com o computador que abriu o turno, porque só ele sabe de um lançamento que ficou sem confirmação do servidor. As vendas continuam normais.</p>
+  <p>Se outro computador usa o mesmo nome de terminal, ele vê o turno, mas aparece <i>“Este turno está aberto em outro aparelho”</i>: tudo o que mexe no dinheiro da gaveta (sangria, suprimento, <b>devolução em dinheiro</b> e <b>recebimento de fiado em dinheiro</b>) e o fechamento ficam com o computador que abriu o turno, porque só ele sabe de um lançamento que ficou sem confirmação do servidor e só ele está com a gaveta. Nesse outro computador, a troca sai em vale-troca ou estorno, e o fiado é recebido no PIX ou no cartão. As vendas continuam normais.</p>
   <p>Se aquele computador travou, quebrou ou ficou sem rede, clique em <span class="ui">Transferir para este aparelho</span>:</p>
   <ol class="steps">
-    <li>Conte o dinheiro da gaveta e digite em <span class="ui">Dinheiro contado na gaveta</span>. O sistema mostra se confere, falta ou sobra em relação ao esperado.</li>
+    <li>Conte o dinheiro da gaveta e digite em <span class="ui">Dinheiro contado na gaveta</span>. O sistema mostra se confere, falta ou sobra em relação ao esperado. Se o envio ficar sem resposta, use <span class="ui">Enviar de novo</span> com a mesma contagem; se nesse meio-tempo entrou dinheiro na gaveta, o sistema mostra o novo esperado e pede para contar de novo.</li>
     <li>Um gerente autoriza com usuário e PIN (o gerente que está no caixa não precisa).</li>
-    <li>O turno passa para este computador, que lança sangria e suprimento e fecha. O que o computador anterior ainda tinha sem confirmação é recusado: nada entra duas vezes na gaveta. Se a contagem mostrou sobra ou falta por causa de um lançamento que não chegou, lance-o aqui.</li>
+    <li>O turno passa para este computador, que lança sangria e suprimento, devolve e recebe em dinheiro e fecha. O que o computador anterior ainda tinha sem confirmação é recusado: nada entra duas vezes na gaveta. Se a contagem mostrou sobra ou falta por causa de um lançamento que não chegou, lance-o aqui.</li>
   </ol>
   <p>A transferência e a diferença contada ficam no fechamento e na auditoria. Computadores com nomes de terminal diferentes (gavetas diferentes) não interferem entre si.</p>
 
@@ -910,7 +910,7 @@ npm.cmd run setup</pre>
     <tr><td>A forma de pagamento está apagada no caixa</td><td>Ela exige cliente: identifique-o com <kbd>Ins</kbd>.</td></tr>
     <tr><td>Desconto pede autorização</td><td>Passou do limite do operador: um gerente digita usuário e PIN.</td></tr>
     <tr><td>Não consigo fechar o caixa</td><td>Há vendas offline pendentes: verifique a conexão e clique em “aguardando envio” no rodapé. Se há sangria ou suprimento <i>sem confirmação</i>, clique em <span class="ui">Resolver agora</span>.</td></tr>
-    <tr><td>“Este turno está aberto em outro aparelho”</td><td>Feche no computador que abriu o turno. Se ele não está disponível, use <span class="ui">Transferir para este aparelho</span>, com a gaveta contada e um gerente (capítulo 9.11).</td></tr>
+    <tr><td>“Este turno está aberto em outro aparelho”</td><td>Feche, faça sangria e suprimento e devolva ou receba em dinheiro no computador que abriu o turno. Se ele não está disponível, use <span class="ui">Transferir para este aparelho</span>, com a gaveta contada e um gerente (capítulo 9.11).</td></tr>
     <tr><td>“1 venda aguardando envio (1 com erro)”</td><td>Clique em <span class="ui">ver o motivo</span>. Se foi login vencido ou o servidor fora do ar, clique em <span class="ui">Enviar agora</span>; nas outras recusas, resolva a causa e reenvie, ou descarte (capítulo 20).</td></tr>
     <tr><td>Diferença no fechamento</td><td>Confira sangrias, suprimentos, trocos e se alguma venda foi lançada na forma errada (relatório do caixa).</td></tr>
     <tr><td>O comprovante sai cortado</td><td>Na janela de impressão, <i>Margens: nenhuma</i> e o papel da bobina.</td></tr>

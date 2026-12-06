@@ -54,6 +54,35 @@ A loja piloto já tem um backup "antes-da-1.4.0" (de antes do piloto). Com a nov
 `instalador.test.mjs`). Agora o backup anota as atualizações pendentes e só é reaproveitado na mesma
 atualização (`d67273a`). Desktop 13/13.
 
+## Achados da revisão final (turno compartilhado entre aparelhos)
+
+**Outro aparelho ainda movimentava a gaveta (alta).** Devolução em dinheiro e recebimento de fiado em
+dinheiro não conferiam o aparelho do turno: RED em `caixa-aparelhos.spec.ts` (o aparelho B gravou uma
+devolução de R$ 20,00 em dinheiro num turno do A: 201). Agora passam pela mesma regra da sangria
+(`CashService.assertDrawerHolder` antes do supervisor e `lockDrawer` com o caixa travado; turno sem
+aparelho é assumido por quem lança). O que não mexe na gaveta (vale-troca, estorno, fiado no PIX)
+segue em qualquer aparelho. Na tela do outro aparelho, a opção de dinheiro some e o motivo aparece.
+GREEN: integração 3 testes novos (recusa antes do supervisor, gaveta e fiado intactos; transferência
+muda quem pode; turno antigo assumido); navegador com dois contextos: B não vê "Dinheiro", devolve em
+vale, esperado da gaveta continua R$ 55,49.
+
+**Campo travado na transferência (média).** Envio sem resposta + gaveta alterada antes do reenvio: a
+tela pedia nova contagem mas o campo seguia somente leitura. RED no navegador (`toBeEditable`:
+`readOnly`). Como o servidor confere a repetição antes do `CASH_CHANGED`, essa recusa garante que nada
+foi gravado; a tela libera o campo com um id novo. GREEN: recontagem de R$ 55,00 transferida, uma
+transferência só no banco, turno com o aparelho B.
+
+**Troco do fiado em outra forma (configuração).** Um PIX marcado com "Dá troco" recebia R$ 15,00 para
+quitar R$ 10,00 com R$ 5,00 de troco: RED em `caixa-aparelhos.spec.ts` (201). O fechamento só conta no
+esperado o fiado recebido em dinheiro, então o troco saía da gaveta sem aparecer (falta de R$ 5,00) e
+sem passar pela regra do aparelho. Agora o troco do fiado é só em dinheiro, na API (400) e na tela (o
+campo "Valor entregue" só aparece no dinheiro; RED no navegador com o PIX: o campo aparecia). GREEN:
+o PIX exato passa; dinheiro com R$ 15,00 dá R$ 5,00 de troco e o esperado sobe R$ 10,00. Na venda,
+"Dá troco" em outra forma segue valendo: lá o troco é descontado do dinheiro no fechamento.
+
+Fora do escopo, de propósito: **cancelar venda em dinheiro** também tira do esperado, mas é feito
+também pela tela de vendas do escritório; não foi restringido ao aparelho do turno.
+
 ## Revisões (ECC)
 
 - `database-reviewer`: impasse entre dois suprimentos num turno sem aparelho (reproduzido: 500);
@@ -62,6 +91,9 @@ atualização (`d67273a`). Desktop 13/13.
 - `typescript-reviewer`: turno sem aparelho fechado por outro aparelho (agora assumido ao abrir a
   tela); mensagem para tela antiga sem identificação; identificação sem `localStorage`; transferência
   sem resposta reenviada com outra contagem (contagem travada). Corrigidos com testes.
+- Revisão final (pós-venda na gaveta): `database-reviewer` sem defeitos (ordem das travas e
+  modos conferidos); `typescript-reviewer` sem defeitos, um ajuste aplicado (devolução aberta em
+  dinheiro quando o turno muda de aparelho volta para vale ou estorno).
 
 ## Verificação
 
@@ -71,8 +103,8 @@ atualização (`d67273a`). Desktop 13/13.
 | `npm run typecheck` | sem erros |
 | `npm test` | API 122, desktop 13 |
 | `npm run build` | web e API compiladas |
-| `npm run test:integration` | 14 arquivos, 102 testes |
-| `npm run test:e2e` | 29 passaram, 2 pulados (capturas do site, só com `CAPTURAS_SITE=1`) |
+| `npm run test:integration` | 14 arquivos, 106 testes |
+| `npm run test:e2e` | 32 passaram, 2 pulados (capturas do site, só com `CAPTURAS_SITE=1`) |
 
 ## Homologação do instalador Windows
 

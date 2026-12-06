@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { expect, type Browser, type BrowserContext, type Page } from '@playwright/test';
 import pg from 'pg';
 import { PRODUCT, USERS } from './global-setup';
@@ -39,6 +40,14 @@ export async function newComputer(browser: Browser, { user = USERS.cashier, term
   const stored = sessions.get(user.username);
   const context = await browser.newContext(stored ? { storageState: stored } : {});
   contexts.add(context);
+  // Cada computador é um aparelho: a sessão reaproveitada traz a identificação do aparelho onde foi feita.
+  await context.addInitScript((id) => {
+    try {
+      localStorage.setItem('pdv:device', id);
+    } catch {
+      // Página sem armazenamento (about:blank): nada a fazer.
+    }
+  }, randomUUID());
   if (terminal) await context.addInitScript((name) => localStorage.setItem('pdv:terminal', name), terminal);
   const page = await context.newPage();
   if (!stored) {

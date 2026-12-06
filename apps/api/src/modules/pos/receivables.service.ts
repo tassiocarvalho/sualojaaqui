@@ -11,6 +11,7 @@ import { AuditService } from '../audit/audit.service';
 import { addDays, dateOnly, isoDate, todayIso } from '../finance/dates';
 import { splitInstallments } from '../purchases/domain/costing';
 import { SettingsService } from '../settings/settings.service';
+import { CashService } from './cash.service';
 import { allocateReceipt, PostSaleError, reduceInstallments } from './domain/post-sale';
 import { fromCents, toCents } from './domain/sale-calculator';
 import { CreateReceiptDto, ListReceivablesQueryDto } from './post-sale.dto';
@@ -96,6 +97,7 @@ export class ReceivablesService {
     private readonly settings: SettingsService,
     private readonly audit: AuditService,
     private readonly authorization: SupervisorAuthorizationService,
+    private readonly cash: CashService,
   ) {}
 
   /** Situação do fiado do cliente: limite, em aberto, vencido e disponível. */
@@ -234,7 +236,7 @@ export class ReceivablesService {
    * Recebimento do fiado no caixa: baixa das parcelas mais antigas para as mais novas.
    * Em dinheiro pode haver troco (sai da gaveta); nas outras formas o valor é exato. Idempotente pelo id.
    */
-  async receive(dto: CreateReceiptDto, user: AuthUser, ip: string) {
+  async receive(dto: CreateReceiptDto, user: AuthUser, ip: string, deviceId?: string) {
     const existing = await this.prisma.customerReceipt.findUnique({ where: { id: dto.id }, include: receiptInclude });
     if (existing) return toReceiptView(existing);
 
@@ -251,11 +253,18 @@ export class ReceivablesService {
     const amountCents = toCents(dto.amount);
     const receivedCents = toCents(dto.received ?? dto.amount);
     if (receivedCents < amountCents) throw badRequest('O valor entregue é menor que o valor a receber');
-    if (receivedCents > amountCents && !method.allowsChange) throw badRequest('Troco só pode ser dado em dinheiro');
+    // Troco do fiado só em dinheiro, mesmo que outra forma esteja configurada com "Dá troco": no fechamento,
+    // o recebimento entra no esperado da gaveta só quando é em dinheiro, e o troco de um Pix sairia dela sem
+    // aparecer na conta (nem passaria pela regra do aparelho do turno).
+    const givesChange = method.kind === PaymentKind.CASH && method.allowsChange;
+    if (receivedCents > amountCents && !givesChange) throw badRequest('Troco do fiado só em dinheiro: nas outras formas, receba o valor exato');
+    // Em dinheiro entra na gaveta (e o troco sai dela): só no aparelho com o turno.
+    const drawer = method.kind === PaymentKind.CASH ? { holder: session.deviceId, deviceId } : null;
+    if (drawer) this.cash.assertDrawerHolder(drawer.holder, drawer.deviceId);
 
     let result: { receipt: ReceiptRow; open: number; link: { seq: number; hash: string } };
     try {
-      result = await this.receiveInTransaction(dto, user, ip, session.id, method, amountCents, receivedCents);
+      result = await this.receiveInTransaction(dto, user, ip, session.id, method, amountCents, receivedCents, drawer);
     } catch (error) {
       // O mesmo recebimento enviado duas vezes ao mesmo tempo (clique duplo): devolve o que foi gravado.
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
@@ -277,11 +286,16 @@ export class ReceivablesService {
     method: { id: string; name: string; kind: PaymentKind; feePercent: Prisma.Decimal; settlementDays: number },
     amountCents: number,
     receivedCents: number,
+    /** Recebimento em dinheiro: o aparelho com o turno (lido antes da trava) e o que pede. */
+    drawer: { holder: string | null; deviceId: string | undefined } | null,
   ) {
     // Ordem das travas: caixa → cliente → parcelas (ver common/prisma/locks.ts).
     return transactionWithRetry(this.prisma, async (tx) => {
-      // O fechamento do caixa espera este recebimento (ou ele encontra o caixa já fechado).
-      if ((await lockCashSession(tx, sessionId, 'share')) !== CashSessionStatus.OPEN) {
+      // O fechamento do caixa e a transferência do turno esperam este recebimento (ou ele encontra o caixa
+      // já fechado ou com outro aparelho).
+      if (drawer) {
+        await this.cash.lockDrawer(tx, sessionId, drawer.holder, drawer.deviceId, 'share');
+      } else if ((await lockCashSession(tx, sessionId, 'share')) !== CashSessionStatus.OPEN) {
         throw new AppException(HttpStatus.CONFLICT, 'Este caixa já foi fechado', ErrorCode.CASH_CLOSED);
       }
       // Dois recebimentos do mesmo cliente ao mesmo tempo passam um de cada vez, sem erro para o operador.

@@ -710,7 +710,8 @@ export function PosPage() {
           {session.device === 'other' && (
             <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">
               <p className="min-w-0 flex-1">
-                <span className="font-medium">Este turno está aberto em outro aparelho.</span> Sangria, suprimento e fechamento são feitos nele.
+                <span className="font-medium">Este turno está aberto em outro aparelho.</span> Sangria, suprimento, devolução e recebimento em
+                dinheiro e o fechamento são feitos nele.
               </p>
               <Button size="sm" variant="outline" onClick={() => setModal('transfer')}>
                 Transferir para este aparelho
@@ -900,6 +901,7 @@ export function PosPage() {
       <ReturnModal
         open={modal === 'return'}
         sessionId={session.id}
+        drawerElsewhere={session.device === 'other'}
         onClose={closeModal}
         onDone={(saleReturn, exchange) => {
           invalidateSalesData(queryClient);
@@ -920,6 +922,7 @@ export function PosPage() {
       <ReceiptModal
         open={modal === 'receipt'}
         sessionId={session.id}
+        drawerElsewhere={session.device === 'other'}
         methods={paymentMethods}
         customer={cart.customer}
         onClose={closeModal}
@@ -1034,7 +1037,7 @@ export function PosPage() {
         />
       )}
       <SwitchOperatorModal open={modal === 'switchOperator'} onClose={closeModal} onSwitch={switchOperator} />
-      {modal === 'sales' && <SessionSalesModal open sessionId={session.id} onClose={closeModal} />}
+      {modal === 'sales' && <SessionSalesModal open sessionId={session.id} drawerElsewhere={session.device === 'other'} onClose={closeModal} />}
       <ConfirmDialog
         open={modal === 'cancelSale'}
         title="Cancelar a venda atual?"
