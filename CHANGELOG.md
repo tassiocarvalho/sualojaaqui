@@ -2,7 +2,7 @@
 
 Cada versão do sistema, da mais nova para a mais antiga. A versão instalada aparece em **Configurações › Sobre o sistema**.
 
-## 1.4.0 — em preparação
+## 1.4.0 — 08/12/2026
 
 ### Novidades
 - **Clientes e CPF na venda**, com formas de pagamento configuráveis.

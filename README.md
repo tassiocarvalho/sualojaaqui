@@ -1066,7 +1066,7 @@ O app abre em **janela própria** (sem barra de endereço) e já traz tudo embut
 
 #### Instalar
 
-1. Baixe o instalador **[VL-Estoque-Setup-1.3.1.exe](https://github.com/tassiocarvalho/vl-estoque/releases/latest/download/VL-Estoque-Setup-1.3.1.exe)** (ou gere com `npm run dist`) e dê dois cliques.
+1. Baixe o instalador **[VL-Estoque-Setup-1.4.0.exe](https://github.com/tassiocarvalho/sualojaaqui/releases/download/v1.4.0/VL-Estoque-Setup-1.4.0.exe)** (ou gere com `npm run dist`), confira o SHA-256 da [página da versão](https://github.com/tassiocarvalho/sualojaaqui/releases/tag/v1.4.0) com `Get-FileHash` e dê dois cliques.
 2. Se aparecer **“O Windows protegeu o computador”**, clique em **Mais informações → Executar assim mesmo**. O aviso aparece porque o instalador não tem assinatura digital paga.
 3. Mantenha a pasta sugerida, clique em **Instalar** e depois em **Concluir**. Não precisa de senha de administrador do Windows (instalação por usuário).
 
@@ -1130,7 +1130,7 @@ O app abre em **janela própria** (sem barra de endereço) e já traz tudo embut
 - **Mudar a versão** (desenvolvimento): `npm run version:set -- 1.5.0` atualiza todos os `package.json`; descreva a versão no `CHANGELOG.md`. O `npm run lint` (e o CI) recusa versões desencontradas.
 
 
-> ℹ️ O instalador publicado (1.3.1) é a versão só de estoque. Para o aplicativo com a frente de caixa (1.4.0), gere um instalador novo com `npm run dist`.
+> ℹ️ O [instalador publicado (1.4.0)](https://github.com/tassiocarvalho/sualojaaqui/releases/tag/v1.4.0) é a versão completa, com a frente de caixa. Para gerar um a partir do código, use `npm run dist`.
 
 Para atualizar o manual, edite [`docs/manual/manual.html`](docs/manual/manual.html) e rode `npm run manual`.
 
@@ -1213,7 +1213,7 @@ No fim do `setup` aparece a **senha provisória do `admin`**. Anote, porque ela 
 
 > 💾 Os dados ficam em `%LOCALAPPDATA%\vl-estoque\pgdata` (ou na pasta de `DB_DATA_DIR`), **fora do OneDrive** de propósito, porque a sincronização de arquivos corrompe bancos de dados. **Backup:** desligue o sistema e copie essa pasta **e** o `apps/api/.env` para um HD externo. Para publicar na nuvem, troque a `DATABASE_URL`, use **HTTPS** e defina `COOKIE_SECURE=true`.
 
-> 🖥️ **App desktop:** o instalador publicado (1.3.1) ainda é o da versão anterior, só de estoque. Para a versão completa, gere um novo com `npm run dist` ou use a Opção B. A frente de caixa também roda pelo navegador (instalável como PWA).
+> 🖥️ **App desktop:** o [instalador publicado (1.4.0)](https://github.com/tassiocarvalho/sualojaaqui/releases/tag/v1.4.0) já é a versão completa, com a frente de caixa, as compras e o financeiro. A frente de caixa também roda pelo navegador (instalável como PWA).
 
 ---
 
