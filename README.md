@@ -559,9 +559,16 @@ classDiagram
     }
     class EscPosBuilder {
         <<domain>>
-        +text() line() pair() wrapped()
-        +bold() large() align()
-        +openDrawer() cut() build() Buffer
+        +text(content)
+        +line(content)
+        +pair(left, right)
+        +wrapped(content)
+        +bold(on)
+        +large(on)
+        +align(align)
+        +openDrawer()
+        +cut()
+        +build() Buffer
     }
     class SalesService {
         +create(dto, operator, token) Sale
@@ -572,6 +579,7 @@ classDiagram
         +open(terminal, openingAmount)
         +addMovement(sessionId, type, amount, reason, token)
         +close(sessionId, countedCash)
+        +transfer(sessionId, countedCash, expectedCash, token)
         +report(sessionId)
     }
     class SupervisorAuthorizationService {
@@ -583,8 +591,9 @@ classDiagram
     }
     class PrintingService {
         <<adapter>>
-        +send(bytes) TCP 9100
+        +send(data)
     }
+    note for PrintingService "Impressora térmica por TCP, porta 9100"
     class StockService {
         +register(command)
         +registerInTransaction(tx, command)
